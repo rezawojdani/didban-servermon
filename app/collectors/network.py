@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import collections
 import ipaddress
+import os
+import socket
 import time
+from urllib.parse import urlsplit
 
 import psutil
 
@@ -15,6 +18,32 @@ from ..core import Worker
 
 SHELLS = {"bash", "sh", "dash", "zsh", "ksh", "nc", "ncat", "netcat", "socat", "telnet", "perl", "python", "python3", "php", "ruby"}
 BAD_DIRS = ("/tmp/", "/dev/shm/", "/var/tmp/", "/run/user/")
+
+
+def own_endpoints(core):
+    """Remote ip:port this program itself talks to (AI API, Telegram proxy, webhook, hub <-> agents).
+    Their connections are expected, never "suspicious" (python running as root would otherwise look like a reverse shell)."""
+    out = set()
+    s = core.settings()
+    urls = [s["ai"].get("base_url") or "", s["alerts"].get("telegram_proxy") or "", s["alerts"].get("webhook_url") or ""]
+    if s["ai"].get("provider") == "ollama" and not s["ai"].get("base_url"):
+        urls.append("http://127.0.0.1:11434")
+    if (core.cfg.get("join") or {}).get("hub"):
+        urls.append(core.cfg["join"]["hub"])
+    for u in urls:
+        try:
+            p = urlsplit(u if "://" in u else "http://" + u)
+            if not p.hostname:
+                continue
+            port = p.port or (443 if p.scheme == "https" else 80)
+            for ai in socket.getaddrinfo(p.hostname, port, proto=socket.IPPROTO_TCP):
+                out.add((ai[4][0], port))
+        except (OSError, ValueError):
+            continue
+    if core.nodes:
+        for n in core.nodes.list():
+            out.add((n["address"], int(n["port"])))
+    return out
 
 
 def is_local(ip: str) -> bool:
@@ -48,6 +77,9 @@ class NetworkMonitor(Worker):
             now = time.time()
             trusted = set(cfg["trusted_ips"])
             bad_ports = set(cfg["suspicious_ports"])
+            me = os.getpid()
+            if now - getattr(self, "_own_ts", 0) > 300:          # refresh (DNS, settings) every 5 minutes
+                self._own, self._own_ts = own_endpoints(core), now
 
             try:
                 conns = psutil.net_connections(kind="inet")
@@ -97,6 +129,8 @@ class NetworkMonitor(Worker):
                              "remote": "{}:{}".format(rip, rport), "status": c.status, "pid": c.pid,
                              "process": name, "user": user, "dir": "in" if inbound else "out"})
                 if c.status != "ESTABLISHED" or is_local(rip) or rip in trusted:
+                    continue
+                if c.pid == me or (rip, rport) in self._own:        # Didban's own traffic (AI, Telegram, hub/agents)
                     continue
 
                 where_l = "{}:{}".format(c.laddr.ip, lport)

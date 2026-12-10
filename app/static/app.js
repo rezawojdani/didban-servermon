@@ -512,12 +512,23 @@ function progressHtml(run) {
   return `<div class="ai-box ai-live">
     <div class="ai-live-head"><span class="ai-orb"><i></i><i></i><i></i></span>
       <b>${queued ? "Waiting in queue" : esc(p ? p.phase : "Starting")}</b><span class="ai-dots"><i>.</i><i>.</i><i>.</i></span>
-      <span class="grow"></span><span class="muted mono ai-elapsed" data-start="${start}">${fmtDur0(Date.now() / 1000 - start)}</span></div>
+      <span class="grow"></span><span class="muted mono ai-elapsed" data-start="${start}">${fmtDur0(Date.now() / 1000 - start)}</span>
+      ${run.id && can("ai_run") ? `<button class="btn sm ai-cancel" data-cancel="${run.id}" title="Stop this analysis (stops paying for tokens)">Cancel</button>` : ""}</div>
     <div class="ai-bar"><i></i></div>
     ${steps.length ? `<div class="ai-steps">${steps.map(s => `<div><span class="muted mono">+${s.t.toFixed(0)}s</span> <code>${esc(s.text)}</code></div>`).join("")}</div>` : ""}
     ${p && p.turns ? `<div class="muted">${p.turns} model turn${p.turns > 1 ? "s" : ""}</div>` : ""}</div>`;
 }
 const fmtDur0 = s => { s = Math.max(0, Math.floor(s)); return Math.floor(s / 60) + ":" + pad(s % 60); };
+document.addEventListener("click", async e => {
+  const b = e.target.closest("button[data-cancel]"); if (!b) return;
+  b.disabled = true;
+  try {
+    const o = {method: "POST", body: {}};
+    if (issueNode && b.closest("#modal")) o.headers = {"X-SM-Node": String(issueNode)};
+    const r = await api(`/api/ai/runs/${b.dataset.cancel}/cancel`, o);
+    toast(r.status === "cancelled" ? "Cancelled" : "Stopping after the current model call…");
+  } catch (err) { toast("Error: " + err.message, 6000); b.disabled = false; }
+});
 setInterval(() => $$(".ai-elapsed[data-start]").forEach(el => el.textContent = fmtDur0(Date.now() / 1000 - +el.dataset.start)), 1000);
 function runHtml(run, actions) {
   if (!run) return "";
@@ -1019,7 +1030,7 @@ const SECTIONS = [
     alerts: "Alerts", backups: "Backup log", ai_runs: "AI analyses", ai_actions: "AI actions", ui_audit: "Dashboard audit log"}],
   ["ai", "✦ AI assistant", "The AI reads problem logs, investigates with read-only commands and proposes fixes. Providers: Anthropic Claude, any OpenAI-compatible API (OpenAI, OpenRouter, vLLM, LM Studio, …) or a local Ollama. Secrets are redacted before sending. In Auto mode only low-risk actions you tick below run without asking.", {
     enabled: "Enabled", provider: ["Provider", ["anthropic", "openai", "ollama"]], base_url: ["Base URL"], api_key: "API key", model: ["Model"],
-    effort: ["Effort", ["low", "medium", "high", "xhigh"]], language: ["Answer language", ["en", "fa"]],
+    effort: ["Effort", ["low", "medium", "high", "xhigh"]], request_timeout: "Timeout per model call (s)", max_run_minutes: "Max minutes per analysis / fix (then it stops)", language: ["Answer language", ["en", "fa"]],
     mode: ["Mode", ["approve", "auto"]], auto_max_risk: ["Auto mode: max risk", ["low", "medium"]],
     auto_analyze: "Analyze new issues automatically", auto_analyze_min_severity: ["Auto-analyze from severity", ["warning", "error", "critical"]],
     max_runs_per_hour: "Max automatic analyses / hour", max_diagnostics: "Max diagnostic commands per analysis",

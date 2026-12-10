@@ -23,5 +23,7 @@ jobs:
         run: python tests/t_fix.py
       - name: Inbox + login notifications
         run: python tests/t_inbox.py
+      - name: AI limits (cancel, time limit, own traffic)
+        run: python tests/t_ai_limits.py
       - name: Multi-node (real hub + agent)
         run: python tests/t_nodes.py

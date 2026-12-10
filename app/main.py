@@ -542,6 +542,16 @@ def ai_runs(req: Request, u=Depends(need("issues"))):
     return run_query("ai_runs", where, params, req)
 
 
+@app.post("/api/ai/runs/{rid}/cancel")
+def ai_run_cancel(rid: int, req: Request, u=Depends(need("ai_run"))):
+    try:
+        out = core.ai.cancel(rid, u["username"])
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    audit(req, "ai_cancel", str(rid))
+    return out
+
+
 @app.get("/api/ai/runs/{rid}")
 def ai_run(rid: int, u=Depends(need("issues"))):
     r = core.db.query("SELECT * FROM ai_runs WHERE id=?", (rid,))

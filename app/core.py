@@ -143,6 +143,7 @@ DEFAULT_SETTINGS = {
         "base_url": "",                   # anthropic: optional relay; openai: required; ollama: default http://127.0.0.1:11434
         "model": "claude-opus-5-5",
         "request_timeout": 300,
+        "max_run_minutes": 10,            # an analysis / fix is stopped after this (no endless token use)
         "effort": "medium",
         "refusal_fallback": True,
         "language": "en",

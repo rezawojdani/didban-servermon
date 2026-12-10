@@ -165,6 +165,10 @@ def redact(text: str) -> str:
     return text
 
 
+class RunStopped(Exception):
+    """A run was cancelled by a user or hit its time limit."""
+
+
 def _loads_lenient(raw):
     """JSON from OpenAI-compatible gateways, tolerating what some of them send: raw control characters inside strings
     (long reasoning text), a byte-order mark / keep-alive whitespace before it, or extra data after the object."""
@@ -218,6 +222,7 @@ class AIAgent(Worker):
         super().__init__(core)
         self.q = queue.Queue()
         self.progress = {}              # run id -> live progress for the UI (phase, steps, start time)
+        self.stop = {}                  # run id -> reason (cancel requested)
         self._client = None
         self._client_sig = None
         core.ai = self
@@ -239,12 +244,36 @@ class AIAgent(Worker):
             c = self.core.settings()["ai"]
             raise ValueError("anthropic SDK not installed (needs Python 3.10+)" if c["provider"] == "anthropic" and not HAVE_SDK
                              else "AI is not configured (Settings → AI: enable, provider, model, key/URL)")
+        busy = self.core.db.scalar("SELECT id FROM ai_runs WHERE issue_id=? AND status IN ('queued','running') ORDER BY id DESC",
+                                   (issue_id,))
+        if busy:                                             # already being analyzed: never queue the same issue twice
+            return busy
         rid = self.core.db.insert("ai_runs", {"ts": time.time(), "issue_id": issue_id, "trigger": trigger,
                                              "requested_by": user, "status": "queued"})
         self.core.db.execute("UPDATE issues SET status=CASE WHEN status IN ('open','analyzed') THEN 'analyzing' ELSE status END "
                              "WHERE id=?", (issue_id,))
         self.q.put(("issue", rid, issue_id, None))
         return rid
+
+    def cancel(self, rid, user):
+        """Stop a queued or running AI run. A running one stops after its current model call returns."""
+        r = self.core.db.query("SELECT status, issue_id FROM ai_runs WHERE id=?", (rid,))
+        if not r or r[0]["status"] not in ("queued", "running"):
+            raise ValueError("this run is not active")
+        self.stop[rid] = "cancelled by {}".format(user)
+        if r[0]["status"] == "queued":
+            self._fail(rid, r[0]["issue_id"], self.stop[rid])
+        return {"status": "cancelling" if r[0]["status"] == "running" else "cancelled"}
+
+    def _guard(self, rid):
+        if rid is None:
+            return
+        if rid in self.stop:
+            raise RunStopped(self.stop[rid])
+        p = self.progress.get(rid)
+        limit = max(1, int(self.core.settings()["ai"].get("max_run_minutes") or 10)) * 60
+        if p and time.time() - p["started"] > limit:
+            raise RunStopped("stopped after the time limit of {} min (Settings → AI → max minutes per run)".format(limit // 60))
 
     def request_question(self, question, user):
         if not self.configured():
@@ -317,17 +346,24 @@ class AIAgent(Worker):
             except queue.Empty:
                 self.ok(sdk=HAVE_SDK, queued=0)
                 continue
+            if rid in self.stop:                             # cancelled while queued
+                self.stop.pop(rid, None)
+                continue
             self.progress[rid] = {"started": time.time(), "phase": "Collecting server state", "steps": [], "turns": 0}
             try:
                 if kind == "fix":
                     self._run_fix(rid, issue_id, question)
                 else:
                     self._run(rid, issue_id, question)
+            except RunStopped as e:
+                log.info("AI run %s stopped: %s", rid, e)
+                self._fail(rid, issue_id, str(e))
             except Exception as e:
                 log.exception("AI run failed")
                 self._fail(rid, issue_id, str(e))
             finally:
                 self.progress.pop(rid, None)
+                self.stop.pop(rid, None)
             self.ok(sdk=HAVE_SDK, queued=self.q.qsize())
 
     def _phase(self, rid, phase, step=None, turn=False):
@@ -656,6 +692,7 @@ class AIAgent(Worker):
                     for msg in runner:              # each yielded message comes before its tools run
                         final = msg
                         self._phase(getattr(self, "_cur", None), "Thinking", turn=True)
+                        self._guard(getattr(self, "_cur", None))
                         if msg.usage:
                             tin += (msg.usage.input_tokens or 0) + (getattr(msg.usage, "cache_read_input_tokens", 0) or 0)
                             tout += msg.usage.output_tokens or 0
@@ -725,6 +762,10 @@ class AIAgent(Worker):
         req = urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
                                      headers=headers, method=method)
         raw = b""
+        p = getattr(self, "progress", {}).get(getattr(self, "_cur", None))
+        if p and not timeout:                                # a single call never outlives the run's time limit
+            left = max(1, int(cfg.get("max_run_minutes") or 10)) * 60 - (time.time() - p["started"])
+            timeout = max(15, min(cfg["request_timeout"], left))
         try:
             with urllib.request.urlopen(req, timeout=timeout or cfg["request_timeout"]) as r:
                 raw = r.read() or b"{}"
@@ -764,6 +805,7 @@ class AIAgent(Worker):
         tin = tout = 0
         use_tools, nudged, text, temp = True, False, "", True
         for _ in range(max_turns or cfg["max_diagnostics"] + 6):
+            self._guard(getattr(self, "_cur", None))
             payload = {"model": cfg["model"], "messages": messages}
             if temp:
                 payload["temperature"] = 0.2
