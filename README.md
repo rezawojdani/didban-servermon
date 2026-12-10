@@ -2,6 +2,7 @@
 
 **Self-hosted monitoring, security auditing and AI-assisted operations for Linux servers — one dashboard for all your servers, fully usable offline.**
 
+[![CI](https://github.com/rezawojdani/didban-servermon/actions/workflows/ci.yml/badge.svg)](https://github.com/rezawojdani/didban-servermon/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Linux%20amd64-informational)
 ![Python](https://img.shields.io/badge/python-3.10%2B-informational)

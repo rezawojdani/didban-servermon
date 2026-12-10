@@ -1,0 +1,27 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: pip install -r requirements.txt "anthropic>=1.1"
+      - name: Shell syntax
+        run: for f in install.sh uninstall.sh get.sh deploy/*.sh; do bash -n "$f" || exit 1; done
+      - name: System management (fake host)
+        run: python tests/t_sys.py
+      - name: Fix with AI (scripted model)
+        run: python tests/t_fix.py
+      - name: Inbox + login notifications
+        run: python tests/t_inbox.py
+      - name: Multi-node (real hub + agent)
+        run: python tests/t_nodes.py

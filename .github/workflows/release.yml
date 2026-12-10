@@ -1,0 +1,36 @@
+name: Release
+
+# Push a tag like v2.2.0 → builds the offline bundle (amd64) and publishes a GitHub release with it.
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build offline bundle
+        env:
+          DEB_TARGETS: "debian:12 debian:13 ubuntu:22.04 ubuntu:24.04"
+        run: sudo -E bash deploy/make-bundle.sh "$PWD/dist"
+      - name: Checksums
+        run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+          generate_release_notes: true
+      - name: Keep the bundle as a build artifact (manual runs)
+        if: "!startsWith(github.ref, 'refs/tags/')"
+        uses: actions/upload-artifact@v4
+        with:
+          name: offline-bundle
+          path: dist/
