@@ -17,7 +17,9 @@ jobs:
       - name: Build offline bundle
         env:
           DEB_TARGETS: "debian:12 debian:13 ubuntu:22.04 ubuntu:24.04"
-        run: sudo -E bash deploy/make-bundle.sh "$PWD/dist"
+        run: |
+          sudo DEB_TARGETS="$DEB_TARGETS" bash deploy/make-bundle.sh "$PWD/dist"
+          sudo chown -R "$(id -u):$(id -g)" dist
       - name: Checksums
         run: cd dist && sha256sum *.tar.gz > SHA256SUMS && cat SHA256SUMS
       - name: Publish release
