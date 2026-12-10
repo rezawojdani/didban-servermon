@@ -32,6 +32,7 @@ if [ -n "$JOIN_URL" ]; then
 fi
 
 SRC="$(cd "$(dirname "$0")" && pwd)"
+USER_PWD="${DIDBAN_CALLER_PWD:-$PWD}"       # the folder the user ran the command in (get.sh runs us from a temp folder)
 LOC=/etc/default/didban          # remembers mode + folders (read by all helper scripts)
 TTY_AUDIT="${SM_TTY_AUDIT:-1}"
 DOMAIN="${SM_DOMAIN:-}"
@@ -129,13 +130,12 @@ if [ -n "${SM_DIR:-}" ]; then
 elif [ -t 0 ]; then
   echo
   echo "Where should Didban be installed?"
-  echo "  1) $DEF_HOME   ${PREV_HOME:+(current install)}${PREV_HOME:-(recommended)}"
-  echo "  2) current folder: $PWD"
-  echo "  3) another folder"
+  if [ -n "$PREV_HOME" ]; then echo "  1) $DEF_HOME   (current install — keeps everything where it is)"
+  else echo "  1) $DEF_HOME   (recommended)"; fi
+  echo "  2) another folder"
   read -rp "Choose [1]: " A
   case "${A:-1}" in
-    2) CHOICE=$PWD;;
-    3) read -rp "Folder path: " CHOICE;;
+    2) read -rp "Folder path [$USER_PWD]: " CHOICE; CHOICE=${CHOICE:-$USER_PWD};;
     *) CHOICE=$DEF_HOME;;
   esac
 else

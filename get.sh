@@ -21,6 +21,7 @@ fi
 case "$REF" in main|master|dev*) URL="https://github.com/$REPO/archive/refs/heads/$REF.tar.gz";;
                   *) URL="https://github.com/$REPO/archive/refs/tags/$REF.tar.gz";; esac
 
+export DIDBAN_CALLER_PWD="$PWD"            # the installer offers this folder, not our temp folder
 W=$(mktemp -d /tmp/didban-get.XXXXXX); trap 'rm -rf "$W"' EXIT
 echo -e "\033[1;36m==> Downloading Didban ServerMon ($REF)\033[0m"
 curl -fsSL --retry 2 -o "$W/src.tgz" "$URL" || { echo "Download failed: $URL"; exit 1; }
