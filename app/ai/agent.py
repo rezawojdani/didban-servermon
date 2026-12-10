@@ -165,6 +165,18 @@ def redact(text: str) -> str:
     return text
 
 
+def _loads_lenient(raw):
+    """JSON from OpenAI-compatible gateways, tolerating what some of them send: raw control characters inside strings
+    (long reasoning text), a byte-order mark / keep-alive whitespace before it, or extra data after the object."""
+    text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else raw
+    text = text.lstrip("\ufeff \t\r\n")
+    try:
+        return json.loads(text, strict=False)
+    except ValueError:
+        obj, _end = json.JSONDecoder(strict=False).raw_decode(text)      # first complete object; ValueError if none
+        return obj
+
+
 def _sse_to_completion(text):
     """'data: {chunk}' lines of a streamed chat completion -> one normal (non-streamed) completion; None if not SSE."""
     chunks = []
@@ -176,7 +188,7 @@ def _sse_to_completion(text):
         if data == "[DONE]":
             break
         try:
-            chunks.append(json.loads(data))
+            chunks.append(json.loads(data, strict=False))
         except ValueError:
             continue
     if not chunks:
@@ -716,7 +728,7 @@ class AIAgent(Worker):
         try:
             with urllib.request.urlopen(req, timeout=timeout or cfg["request_timeout"]) as r:
                 raw = r.read() or b"{}"
-                return json.loads(raw)
+                return _loads_lenient(raw)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")[:600]
             try:
