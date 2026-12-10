@@ -165,6 +165,40 @@ def redact(text: str) -> str:
     return text
 
 
+def _sse_to_completion(text):
+    """'data: {chunk}' lines of a streamed chat completion -> one normal (non-streamed) completion; None if not SSE."""
+    chunks = []
+    for line in text.splitlines():
+        line = line.strip()
+        if not line.startswith("data:"):
+            continue
+        data = line[5:].strip()
+        if data == "[DONE]":
+            break
+        try:
+            chunks.append(json.loads(data))
+        except ValueError:
+            continue
+    if not chunks:
+        return None
+    msg, calls, finish, usage = {"role": "assistant", "content": ""}, {}, None, {}
+    for c in chunks:
+        usage = c.get("usage") or usage
+        for ch in c.get("choices") or []:
+            d = ch.get("delta") or ch.get("message") or {}
+            msg["content"] += d.get("content") or ""
+            for tc in d.get("tool_calls") or []:
+                cur = calls.setdefault(tc.get("index", len(calls)), {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                cur["id"] = tc.get("id") or cur["id"]
+                f = tc.get("function") or {}
+                cur["function"]["name"] += f.get("name") or ""
+                cur["function"]["arguments"] += f.get("arguments") or ""
+            finish = ch.get("finish_reason") or finish
+    if calls:
+        msg["tool_calls"] = [calls[k] for k in sorted(calls)]
+    return {"choices": [{"index": 0, "message": msg, "finish_reason": finish or "stop"}], "usage": usage}
+
+
 class AIAgent(Worker):
     name = "ai"
 
@@ -678,9 +712,11 @@ class AIAgent(Worker):
             headers["Authorization"] = "Bearer " + cfg["api_key"]
         req = urllib.request.Request(url, data=json.dumps(payload).encode() if payload is not None else None,
                                      headers=headers, method=method)
+        raw = b""
         try:
             with urllib.request.urlopen(req, timeout=timeout or cfg["request_timeout"]) as r:
-                return json.loads(r.read() or b"{}")
+                raw = r.read() or b"{}"
+                return json.loads(raw)
         except urllib.error.HTTPError as e:
             body = e.read().decode("utf-8", "replace")[:600]
             try:
@@ -695,7 +731,14 @@ class AIAgent(Worker):
             raise RuntimeError("no answer from {} within {}s ({}). Slow model? Raise Settings → AI → request timeout."
                                .format(url.split("/v1")[0], timeout or cfg["request_timeout"], e or "timed out"))
         except ValueError:
-            raise RuntimeError("the server at {} did not return JSON (wrong Base URL?)".format(url.split("/v1")[0]))
+            text = raw.decode("utf-8", "replace").strip()
+            merged = _sse_to_completion(text)          # some gateways stream (SSE) for certain models even without stream=true
+            if merged is not None:
+                return merged
+            snippet = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", text))[:200] or "(empty answer)"
+            raise RuntimeError("the server at {} answered with something that is not JSON for model '{}': {} — "
+                               "the gateway may not support this model (try another model) or the Base URL is wrong"
+                               .format(url.split("/v1")[0], (payload or {}).get("model", cfg.get("model")), snippet))
 
     def _run_openai(self, cfg, system, context, schemas, dispatch, final_name, record, result,
                     max_turns=None, json_only=JSON_ONLY, final_key="summary"):
