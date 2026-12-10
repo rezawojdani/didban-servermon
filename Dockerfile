@@ -18,7 +18,8 @@ RUN pip install -r requirements.txt "anthropic>=1.1" ${PIP_INDEX_URL:+--index-ur
 
 COPY app ./app
 
+# healthy = the service accepts connections on its port. (An agent only talks mutual TLS with its hub and has no
+# login page, so an HTTP request from here would always fail even though it works.)
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
-  CMD python -c "import json,os,ssl,urllib.request as u;c=json.load(open(os.environ['DIDBAN_CONFIG']));s='https' if c.get('tls_cert') else 'http';u.urlopen(s+'://127.0.0.1:%s/login'%c['port'],context=ssl._create_unverified_context(),timeout=4)"
-
+  CMD python -c "import json,os,socket;c=json.load(open(os.environ['DIDBAN_CONFIG']));h=c.get('host') or '127.0.0.1';h='127.0.0.1' if h in ('0.0.0.0','::','') else h;socket.create_connection((h,int(c['port'])),4).close()"
 CMD ["python", "-m", "app.main"]
