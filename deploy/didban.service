@@ -1,0 +1,18 @@
+[Unit]
+Description=Didban - Linux monitoring dashboard
+After=network-online.target auditd.service systemd-journald.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+Environment=DIDBAN_CONFIG=/etc/didban/config.json
+Environment=PYTHONUNBUFFERED=1
+WorkingDirectory=/opt/didban
+ExecStart=/opt/didban/venv/bin/python -m app.main
+Restart=always
+RestartSec=5
+Nice=5
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

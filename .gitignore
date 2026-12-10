@@ -1,0 +1,25 @@
+# created when Didban is installed inside this folder
+venv/
+.venv/
+config/
+data/
+__pycache__/
+*.pyc
+/ssl.sh
+/check.sh
+/port.sh
+/portlib.sh
+/docker-compose.yml
+
+# build output and offline bundles (published on the Releases page, never committed)
+dist/
+offline/
+Offline Package/
+*.tar.gz
+
+# local notes / private handoff (not for the public repository)
+HANDOFF.md
+/*.txt
+!/requirements.txt
+*.local.md
+.env

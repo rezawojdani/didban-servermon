@@ -1,0 +1,15 @@
+venv
+config
+data
+**/__pycache__
+*.md
+deploy
+.git
+tests
+dist
+offline
+Offline Package
+*.tar.gz
+.github
+docs
+get.sh
