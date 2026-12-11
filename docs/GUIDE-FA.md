@@ -212,7 +212,11 @@ cd /root/didban && sudo bash install.sh
 
 **حالت Auto (بعداً، وقتی اعتماد کردی):** `Mode = auto` و در «Actions allowed in Auto mode» فقط کارهایی که می‌خوای خودکار انجام بشن رو تیک بزن (مثل restart_service، restart_container، journal_vacuum). کارهای پرخطر هیچ‌وقت خودکار اجرا نمی‌شن.
 
-✅ صفحه‌ی **Issues & AI** بالاش می‌نویسه: `AI: claude-opus-5-5 · mode approval required`
+✅ **Settings ← AI assistant ← Save & test connection** پیام موفقیت نشان می‌دهد.
+
+> **تحلیل خودکار** به‌طور پیش‌فرض **خاموش** است تا توکن هدر نرود؛ هر مشکلی را با دکمه‌ی **✦ Analyze** خودت بفرست. اگر خواستی روشنش کن (Settings ← AI یا از منوی ربات تلگرام).
+
+**AI مدرک نشان می‌دهد:** هر تحلیل اول یک حکم دارد — **✓ No action needed** (بی‌خطر)، **⚠ Action needed** یا **? Unclear** — و باید خط‌های لاگی را که به آن تکیه کرده عیناً نقل کند. اگر آن خط‌ها در لاگ واقعی نباشند، با برچسب «Evidence NOT found» نشان داده می‌شود و هیچ اقدامی رویش انجام نمی‌شود. هشدارهایی که خود لاگ می‌گوید «عادی است»، بسته می‌شوند. برای توقف یک تحلیل، دکمه‌ی **Cancel**؛ هر تحلیل حداکثر ۱۰ دقیقه (Settings ← AI).
 
 ### 🛠 Fix with AI (درست کردن با یک کلیک)
 بعد از Analyze، در پنجره‌ی مشکل دکمه‌ی **🛠 Fix with AI** ظاهر می‌شود. فقط ادمین این دکمه را می‌بیند و در تلگرام هم هست.
@@ -231,7 +235,7 @@ cd /root/didban && sudo bash install.sh
 ## قدم ۹ — تلگرام
 
 1. در تلگرام به **@BotFather** پیام بده ← `/newbot` ← اسم بده ← **توکن** رو کپی کن.
-2. داشبورد ← **Settings ← Alerts & Telegram** ← توکن رو در **Telegram bot token** بذار ← **Save settings**.
+2. داشبورد ← **Settings ← Notifications ← Telegram & webhook** ← توکن رو در **Telegram bot token** بذار ← **Save settings**.
 3. در تلگرام به **ربات خودت** پیام `/id` بده ← عددی که جواب می‌ده رو کپی کن.
 4. همون عدد رو در **Telegram chat id(s)** بذار ← **Save settings**.
 5. دکمه‌ی **Send test alert** بالای همین بخش رو بزن.
@@ -242,12 +246,12 @@ cd /root/didban && sudo bash install.sh
 
 ---
 
-## قدم ۹.۵ — اعلان‌ها: Inbox و زنگوله 🔔
+## قدم ۹.۵ — Problems، زنگوله 🔔، Mattermost و منوی تلگرام
 
 همه‌ی چیزهایی که به توجه تو نیاز دارند **در یک جا** جمع می‌شوند: مشکل‌ها (Issues)، هشدارها، ورودهای SSH، رویدادهای امنیتی، Docker، منابع، سخت‌افزار و وضعیت سرورها — **از همه‌ی سرورها**.
 
 - **زنگوله بالای صفحه:** تعداد خوانده‌نشده‌ها و آخرین موارد. «Mark all read» همه را خوانده‌شده می‌کند.
-- **منوی Inbox → Notifications:** فهرست کامل با فیلتر نوع (چپ)، وضعیت (Unread / Snoozed / Done / All)، شدت، سرور و جستجو.
+- **منوی Problems:** فهرست کامل با دکمه‌های نوع (بالا)، وضعیت (Unread / Snoozed / Done / All)، شدت و جستجو. سرور را با تب‌های بالای صفحه انتخاب کن (All servers = همه). روی هر مورد کلیک کنی، جزئیات و نتیجه‌ی AI **همان‌جا زیرش** باز می‌شود.
 - **کنار هر مورد:**
 
 | دکمه | کار |
@@ -268,7 +272,7 @@ cd /root/didban && sudo bash install.sh
 | تنظیم | پیشنهاد | یعنی |
 |---|---|---|
 | Send to Telegram | `new` | فقط ورود از **IP جدید**، ورود **root**، یا خارج از شبکه‌های مورد اعتماد به تلگرام می‌رود. `all` = همه، `off` = هیچ |
-| Trusted networks | مثلاً `192.168.1.0/24` | ورود از این شبکه‌ها فقط در Inbox ثبت می‌شود |
+| Trusted networks | مثلاً `192.168.1.0/24` | ورود از این شبکه‌ها فقط در Problems ثبت می‌شود |
 | Quiet hours | `23-7` | شب‌ها ورودهای عادی به تلگرام نمی‌روند؛ ورود مشکوک همچنان می‌رود |
 | Group repeated logins | `30` | چند ورود یک کاربر از یک IP در ۳۰ دقیقه = یک اعلان |
 
@@ -280,9 +284,31 @@ cd /root/didban && sudo bash install.sh
 
 ---
 
+### Mattermost و «چه چیزی کجا برود»
+
+**Settings ← Notifications:**
+1. **Mattermost:** در Mattermost برو به Integrations ← Incoming Webhooks ← Add Incoming Webhook، آدرس را کپی کن و در **Incoming webhook URL** بگذار و **Send to Mattermost** را تیک بزن. (فقط اعلان؛ لازم نیست Mattermost به داشبورد وصل شود.)
+2. **جدول Channels per kind:** برای هر نوع (سرور قطع، بحرانی، خطا، هشدار، ورود غیرعادی، ورود عادی، گزارش AI، خلاصه‌ی روزانه) تعیین کن به Telegram، Mattermost و Webhook برود یا نه. Problems همیشه همه‌چیز را دارد.
+3. **Daily summary at:** ساعت خلاصه‌ی روزانه (پیش‌فرض ۸ صبح؛ `-1` = خاموش).
+
+### منوی ربات تلگرام
+
+به ربات `/start` بفرست. یک پیام با دکمه می‌آید و با هر دکمه **همان پیام عوض می‌شود** (چت شلوغ نمی‌شود):
+
+| دکمه | کار |
+|---|---|
+| 📊 Status | وضعیت همه‌ی سرورها در یک پیام |
+| ⚠️ Problems | مشکل‌های باز؛ روی هر کدام: Acknowledge، Analyze، و برای ورودها Trust / Block |
+| 🖥 Servers | انتخاب سرور ← جزئیات، **Containers** (Restart با تأیید)، **Chart**، **Silence 1h** (حالت تعمیرات) |
+| 📈 Charts | انتخاب CPU / RAM / Disk / Net، بازه‌ی 1h / 24h / 7d و سرور ← **عکس نمودار** |
+| 🔔 My notifications | برای همین چت: روشن/خاموش کردن هر نوع اعلان، ساعت سکوت، Mute 1h (قطع سرور و بحرانی همیشه می‌آیند) |
+| 🤖 AI | روشن/خاموش کردن تحلیل خودکار |
+
+---
+
 ## قدم ۱۰ — کاربرها و دسترسی‌ها
 
-1. **Settings ← Users & audit log** ← **+ Add user**
+1. **Settings ← Users** ← **+ Add user**
 2. Username، Password (همون قوانین رمز)، Role = `user`
 3. تیک دسترسی‌ها — مثلاً برای کسی که فقط باید نگاه کنه:
    - ✔ overview، issues، timeline، docker، network، alerts
@@ -298,7 +324,7 @@ cd /root/didban && sudo bash install.sh
 | activity | دیدن دستورهای کاربرهای SSH (حساس!) |
 | network | شبکه |
 | backups / backups_restore | دیدن بکاپ / دانلود و Restore |
-| alerts | Inbox و زنگوله (اعلان‌ها) |
+| alerts | Problems و زنگوله (اعلان‌ها) |
 | nodes | باز کردن سرورهای دیگر (Multi-node) |
 | system_view / system_manage | تب System: دیدن / مدیریت |
 
@@ -353,7 +379,7 @@ whoami
 ls /etc
 sudo systemctl status ssh
 ```
-✅ داشبورد ← **Inbox ← Logins & commands**: Session جدید با IP خودت و دستورها با زمان دقیق.
+✅ داشبورد ← **History ← Logins & commands**: Session جدید با IP خودت و دستورها با زمان دقیق.
 
 ### ب) بکاپ خودکار
 ```bash
@@ -366,13 +392,13 @@ echo "test" | sudo tee /etc/didban-test.txt
 ```bash
 logger -p user.err "ERROR: test failure from didban guide"
 ```
-✅ زنگوله: یک اعلان جدید. **Inbox ← Timeline**: یک رویداد قرمز. **Inbox ← Issues & AI**: یک Issue جدید ← بازش کن ← **Analyze with AI** ← چند ثانیه بعد علت و راه‌حل به فارسی.
+✅ زنگوله: یک اعلان جدید. **History ← Timeline**: یک رویداد قرمز. **Problems**: روی مورد کلیک کن ← **Analyze with AI** ← چند ثانیه بعد حکم، مدرک، علت و راه‌حل همان‌جا زیرش.
 
 ### د) Docker (اگه Docker داری)
 ```bash
 docker run --name sm-test alpine sh -c "echo ERROR something broke; exit 1"
 ```
-✅ **Docker** و **Inbox**: «Container sm-test exited with code 1». بعد پاکش کن: `docker rm sm-test`
+✅ **Docker** و **Problems**: «Container sm-test exited with code 1». بعد پاکش کن: `docker rm sm-test`
 
 ### هـ) تلگرام
 ✅ برای خطای «ج» یا «د» پیام تلگرام اومده؛ اگه AI اقدامی پیشنهاد داده باشه، دکمه‌های **Approve / Reject** دارن.
@@ -393,13 +419,13 @@ docker run --name sm-test alpine sh -c "echo ERROR something broke; exit 1"
 
 | بخش | خروجی |
 |---|---|
-| Inbox ← Logins & commands ← Commands | همه‌ی دستورهای کاربرها (+ خلاصه‌ی تعداد به ازای هر کاربر) |
-| Inbox ← Logins & commands ← Sessions | ورود و خروج‌ها با IP |
-| Inbox (Notifications / Timeline / Issues / Network) | رویدادها و خطاها |
+| History ← Logins & commands ← Commands | همه‌ی دستورهای کاربرها (+ خلاصه‌ی تعداد به ازای هر کاربر) |
+| History ← Logins & commands ← Sessions | ورود و خروج‌ها با IP |
+| Problems و History (Timeline / Network) | رویدادها و خطاها |
 | Overview ← Processes | لیست پروسه‌ها با همون مرتب‌سازی |
-| Settings ← Users & audit log | کارهای کاربرهای داشبورد (فقط admin) |
+| History ← Dashboard audit log | کارهای کاربرهای داشبورد (فقط admin) |
 
-> مثال: گزارش کارهای کاربر `ali` در هفته‌ی گذشته ← Inbox ← Logins & commands ← تاریخ‌ها + User = ali ← **Apply** ← **MD**.
+> مثال: گزارش کارهای کاربر `ali` در هفته‌ی گذشته ← History ← Logins & commands ← تاریخ‌ها + User = ali ← **Apply** ← **MD**.
 > هر خروجی گرفتن هم در Audit log ثبت می‌شه.
 
 ---
@@ -457,8 +483,19 @@ docker run --name sm-test alpine sh -c "echo ERROR something broke; exit 1"
 
 **مثال:** IP داخلی هاب `192.168.1.10` (پورت داشبورد `8443`) و سرور جدید `192.168.1.20`.
 
+### دو حالت اتصال
+
+| حالت | کی | چه می‌شود |
+|---|---|---|
+| **Same network (LAN)** | سرور در همان شبکه است | هاب به سرور وصل می‌شود؛ پورت `8444` فقط برای IP هاب باز می‌شود |
+| **Anywhere (Internet / NAT)** | سرور بیرون از شبکه یا پشت NAT است | **سرور خودش به هاب وصل می‌شود** و اتصال را باز نگه می‌دارد؛ روی سرور **هیچ پورتی باز نمی‌شود**. هاب باید آدرسی داشته باشد که سرور به آن برسد (IP عمومی، دامنه یا VPN) |
+
+در پنجره‌ی Add server حالت را انتخاب کن؛ بقیه‌ی کار یکی است. همین Agent را می‌شود از GitHub هم نصب کرد (بخش «Install from GitHub instead» همان پنجره).
+
+**آپدیت Agentها:** در **Settings ← Servers** کنار سرورهایی که نسخه‌ی قدیمی دارند دکمه‌ی **⬆ Update** هست؛ یک دستور یک‌خطی می‌دهد که روی همان سرور بزنی؛ آپدیت می‌شود و وصل می‌ماند.
+
 ### ۱) روی داشبورد
-1. **Servers → + Add server**
+1. دکمه‌ی **+** بالای صفحه (یا **Settings ← Servers ← + Add server**)
 2. **Name:** مثلاً `db-server`
 3. **آدرس داشبورد:** آدرسی که سرور جدید به آن می‌رسد، مثلاً `https://192.168.1.10:8443` (اگر با دامنه یا IP بیرونی وارد شده‌ای، اینجا IP داخلی را بنویس).
 4. **Create join command** ← دکمه‌ی **Copy command**. یک ساعت اعتبار دارد و فقط یک بار کار می‌کند.
@@ -480,7 +517,7 @@ curl -fsSk --pinnedpubkey 'sha256//…' 'https://192.168.1.10:8443/api/public/ag
 > `curl` نداری یا می‌خواهی از پوشه/بسته‌ی آفلاین نصب کنی؟ در همان پنجره «No curl…» را باز کن؛ دستور `sudo bash install.sh --join …` را داخل پوشه‌ی برنامه بزن.
 
 ### ۳) بررسی
-چند ثانیه بعد سرور در صفحه‌ی **Servers** ظاهر می‌شود. از منوی بالای صفحه انتخابش کن؛ همه‌ی تب‌ها اطلاعات همان سرور را نشان می‌دهند. **Inbox و زنگوله همیشه اعلان‌های همه‌ی سرورها را با هم نشان می‌دهند** (با فیلتر سرور).
+چند ثانیه بعد سرور به‌صورت یک **تب بالای صفحه** اضافه می‌شود. تب **All servers** همه‌ی سرورها را با یک نگاه نشان می‌دهد (سالم‌ها سبز، مشکل‌دارها اول). روی تب هر سرور بزنی، همه‌ی صفحه‌ها اطلاعات همان سرور را نشان می‌دهند. **Problems و زنگوله اعلان‌های همه‌ی سرورها را دارند.**
 
 ### اگر وصل نشد
 دو مسیر شبکه باید باز باشد:
@@ -557,7 +594,7 @@ tar xzf didban-offline-*.tar.gz && cd didban && sudo bash install.sh
 | `✘ service didban is NOT running` | خطای برنامه | `journalctl -u didban -n 50 --no-pager` و خروجی رو بفرست |
 | `✘ port … is used by another program` | تداخل پورت | `sudo bash /opt/didban/port.sh` |
 | SSL نگرفت | DNS اشتباه / پورت 80 بسته / Cloudflare نارنجی | قدم ۱ و ۲ ← `ssl.sh دامنه` |
-| User Activity خالیه | auditd فعال نیست (VPS کانتینری) | `systemctl status auditd` و `auditctl -l` |
+| History ← Logins & commands خالیه | auditd فعال نیست (VPS کانتینری) | `systemctl status auditd` و `auditctl -l` |
 | بخش AI می‌گه SDK نصب نیست | پایتون زیر 3.10 | سیستم‌عامل رو به Ubuntu 22.04+ ارتقا بده |
 | AI می‌گه `Cannot reach the AI API` | سرور به API دسترسی نداره | Base URL (relay) در Settings ← AI |
 | تلگرام پیام نمی‌ده | توکن یا chat id اشتباه، یا فیلتر | `/id` دوباره، یا Telegram HTTP proxy |

@@ -114,7 +114,9 @@ MIGRATIONS = [("events", "fingerprint", "TEXT"), ("ai_runs", "fix_status", "TEXT
               ("alerts", "kind", "TEXT"), ("alerts", "title", "TEXT"), ("alerts", "akey", "TEXT"), ("alerts", "fp", "TEXT"),
               ("alerts", "count", "INTEGER DEFAULT 1"), ("alerts", "last_ts", "REAL"), ("alerts", "issue_id", "INTEGER"),
               ("alerts", "node_id", "INTEGER"), ("alerts", "ref", "TEXT"), ("alerts", "meta", "TEXT"),
-              ("alerts", "acked_by", "TEXT"), ("alerts", "acked_ts", "REAL"), ("alerts", "snooze_until", "REAL")]
+              ("alerts", "acked_by", "TEXT"), ("alerts", "acked_ts", "REAL"), ("alerts", "snooze_until", "REAL"),
+              # 2.3: AI verdict + verified evidence
+              ("ai_runs", "verdict", "TEXT"), ("ai_runs", "evidence", "TEXT"), ("ai_runs", "evidence_ok", "INTEGER")]
 
 # table -> timestamp column (used by retention)
 TIME_COLUMNS = {

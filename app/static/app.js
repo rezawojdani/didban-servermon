@@ -4,13 +4,15 @@ const $ = id => document.getElementById(id);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"}[c]));
 async function api(path, opts = {}, _retried) {
+  if (current && TABS[current] && TABS[current].global && !(opts.headers && opts.headers["X-SM-Node"]))
+    opts = Object.assign({}, opts, {headers: Object.assign({}, opts.headers || {}, {"X-SM-Node": "0"})});
   const o = Object.assign({}, opts, {headers: Object.assign({"Content-Type": "application/json", "X-Requested-With": "didban"}, opts.headers || {})});
   if (o.body && typeof o.body !== "string") o.body = JSON.stringify(o.body);
   const r = await fetch(location.origin + path, o);
   if (r.status === 401) { location.href = "/login"; throw new Error("login required"); }
   if (!r.ok) {
     let d = {}; try { d = await r.json(); } catch (e) { d = {detail: r.statusText}; }
-    if (d.node_missing) setNode("0");                  // selected server was removed
+    if (d.node_missing) setScope("all");               // selected server was removed
     if (r.status === 403 && String(d.detail).startsWith("REAUTH") && !_retried) {   // sensitive action: confirm password (+2FA)
       await reauth();
       return api(path, opts, true);
@@ -150,31 +152,35 @@ function gauge(el, label, pct, text, sub) {
 }
 
 // =============== session, navigation, theme ===============
-let ME = null, PERMS = {};
+let ME = null, PERMS = {}, ME_VERSION = "";
 const can = p => ME && (ME.role === "admin" || (p !== "admin" && ME.perms.includes(p)));
 // Navigation: 6 sections in the sidebar; a section with several pages shows them as tabs under the top bar.
 const TABS = {
   overview: {title: "Overview", group: "overview", perm: "overview"},
   gpu: {title: "GPU", group: "overview", perm: "overview"},
-  inbox: {title: "Notifications", group: "inbox", perm: "alerts"},
-  issues: {title: "Issues & AI", group: "inbox", perm: "issues"},
-  timeline: {title: "Timeline", group: "inbox", perm: "timeline"},
-  activity: {title: "Logins & commands", group: "inbox", perm: "activity"},
-  network: {title: "Network", group: "inbox", perm: "network"},
-  servers: {title: "Servers", group: "servers", perm: "nodes"},
-  docker: {title: "Docker", group: "docker", perm: "docker"},
-  system: {title: "System", group: "system", perm: "system_view"},
-  backups: {title: "Backups", group: "system", perm: "backups"},
-  settings: {title: "Settings", group: "settings", perm: "admin"},
-  users: {title: "Users & audit log", group: "settings", perm: "admin"},
+  inbox: {title: "Problems", group: "problems", perm: "alerts"},
+  issues: {title: "Issues & AI", group: "problems", perm: "issues", hidden: true},
+  docker: {title: "Containers", group: "docker", perm: "docker", server: true},
+  system: {title: "Management", group: "system", perm: "system_view", server: true},
+  backups: {title: "Backups", group: "system", perm: "backups", server: true},
+  timeline: {title: "Timeline", group: "history", perm: "timeline", server: true},
+  activity: {title: "Logins & commands", group: "history", perm: "activity", server: true},
+  network: {title: "Network", group: "history", perm: "network", server: true},
+  audit: {title: "Dashboard audit log", group: "history", perm: "admin", global: true},
+  settings: {title: "Settings", group: "settings", perm: "admin", global: true},
+  users: {title: "Users", group: "settings", perm: "admin", global: true},
+  servers: {title: "Servers", group: "settings", perm: "nodes", global: true},
 };
-const GROUP_TITLES = {overview: "Overview", inbox: "Inbox", servers: "Servers", docker: "Docker", system: "System", settings: "Settings"};
+const GROUP_TITLES = {overview: "Overview", problems: "Problems", docker: "Docker", system: "System", history: "History", settings: "Settings"};
 const TITLES = Object.fromEntries(Object.entries(TABS).map(([k, v]) => [k, v.title]));
 let current = null;
 const loaders = {};
 const tabOk = t => TABS[t] && can(TABS[t].perm) && !(t === "gpu" && !gpuSeen);
-const groupTabs = g => Object.keys(TABS).filter(t => TABS[t].group === g && tabOk(t));
+const groupTabs = g => Object.keys(TABS).filter(t => TABS[t].group === g && tabOk(t) && !TABS[t].hidden);
 let gpuSeen = false;
+// scope = the server tab on top: "all" or a server id ("0" = this dashboard's own server)
+let scope = localStorage.getItem("sm-scope") || "all";
+const scoped = () => scope !== "all";
 function renderNav() {
   $$("#nav a[data-group]").forEach(a => a.classList.toggle("hidden", !groupTabs(a.dataset.group).length));
 }
@@ -189,7 +195,11 @@ function go(tab) {
   const g = TABS[tab].group, sibs = groupTabs(g);
   localStorage.setItem("sm-last-" + g, tab);
   $$("#nav a[data-group]").forEach(a => a.classList.toggle("active", a.dataset.group === g));
-  $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + tab));
+  // "All servers" shows the fleet on Overview; pages about one server ask which one
+  let shown = tab;
+  if (!scoped() && TABS[tab].group === "overview") shown = "fleet";
+  else if (!scoped() && TABS[tab].server && NODES.length > 1) shown = "pick";
+  $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + shown));
   $("pageTitle").textContent = GROUP_TITLES[g];
   const sub = $("subnav");
   sub.classList.toggle("hidden", sibs.length < 2);
@@ -198,7 +208,9 @@ function go(tab) {
   if (location.hash.slice(1) !== tab) history.replaceState(null, "", "#" + tab);
   document.body.classList.remove("nav-open");
   $("bellPanel").classList.add("hidden");
-  if (loaders[tab]) loaders[tab]();
+  if (shown === "fleet") renderFleet();
+  else if (shown === "pick") renderPick(TABS[tab].title);
+  else if (loaders[tab]) loaders[tab]();
   paintBadges();
 }
 $$("#nav a[data-group]").forEach(a => a.onclick = () => go(a.dataset.group));
@@ -219,7 +231,7 @@ async function pollLive() {
   if (d.gpu && d.gpu.available && !gpuSeen) { gpuSeen = true; renderNav(); if (current && TABS[current].group === "overview") go(current); }
   const pc = $("pendingChip"); pc.textContent = "⏳ " + d.pending_actions + " fix" + (d.pending_actions > 1 ? "es" : "") + " to approve";
   pc.classList.toggle("hidden", !d.pending_actions); pc.onclick = () => go("issues");
-  if (d.version) $("verLine").textContent = "Didban ServerMon v" + d.version;
+  if (d.version && getNode() === "0") { $("verLine").textContent = "Didban ServerMon v" + d.version; ME_VERSION = d.version; }
   const m = d.metrics;
   if (!m || !m.cpu) return;
   $("host").textContent = m.hostname + " · " + m.os;
@@ -548,10 +560,13 @@ function runHtml(run, actions) {
       ${tr.length ? `<h4>Steps (${tr.length})</h4><div class="transcript">${tr.map(t => `<details><summary>${t.command.startsWith("🛠") ? "" : "$ "}${esc(t.command)}</summary><div class="muted" dir="auto">${esc(t.reason)}</div><pre>${esc(t.output)}</pre></details>`).join("")}</div>` : ""}
     </div>`;
   }
+  const V = {no_action: ["v-ok", "✓ No action needed"], action_needed: ["v-act", "⚠ Action needed"], unclear: ["v-unk", "? Unclear — not confirmed"]};
+  const [vc, vt] = V[run.verdict] || [];
   return `<div class="ai-box">
-    <div class="row">${sev(run.severity)} <b>${esc(run.category)}</b> <span class="muted">confidence: ${esc(run.confidence)} · ${esc(run.model)} · ${fmtDT(run.finished_ts)} · by ${esc(run.requested_by)}</span></div>
+    <div class="row">${vt ? `<span class="verdict ${vc}">${vt}</span>` : sev(run.severity)} <span class="muted">${esc(run.category)} · confidence: ${esc(run.confidence)} · ${esc(run.model)} · ${fmtDT(run.finished_ts)} · by ${esc(run.requested_by)}</span></div>
     ${run.question ? `<h4>Question</h4><div dir="auto">${esc(run.question)}</div>` : ""}
-    <h4>Summary</h4>${md(run.summary)}
+    <div class="ai-sum" dir="auto">${md(run.summary)}</div>
+    ${run.evidence ? `<div class="evid ${run.evidence_ok ? "" : "bad"}"><div class="evid-h">${run.evidence_ok ? "✓ Evidence (found in the logs)" : "⚠ Evidence NOT found in the logs — treat this answer with care"}</div><pre>${esc(run.evidence)}</pre></div>` : ""}
     ${run.root_cause ? `<h4>Root cause</h4>${md(run.root_cause)}` : ""}
     ${run.solution ? `<h4>Solution</h4>${md(run.solution)}` : ""}
     ${actions && actions.length ? `<h4>Proposed fixes</h4>${actions.map(actionHtml).join("")}` : ""}
@@ -559,7 +574,8 @@ function runHtml(run, actions) {
   </div>`;
 }
 let issueTimer = null, issueNode = null;
-async function openIssue(id, node) {
+async function openIssue(id, node, box) {
+  if (box && !box.isConnected) return;
   issueNode = node || null;
   const iapi = (p, o = {}) => api(p, issueNode ? Object.assign({}, o, {headers: {"X-SM-Node": String(issueNode)}}) : o);
   const ipost = (p, b) => iapi(p, {method: "POST", body: b || {}});
@@ -568,9 +584,9 @@ async function openIssue(id, node) {
   const i = d.issue, last = d.runs[0];
   const runActions = last ? d.actions.filter(a => a.run_id === last.id) : [];
   const busyRun = last && (last.status === "queued" || last.status === "running");
-  const body = modal((node ? nodeName(node) + " · " : "") + "Issue #" + i.id, `
-    <div class="row">${sev(i.severity)} ${sev(i.status)} <b dir="auto">${esc(i.title)}</b></div>
-    <div class="muted">${esc(i.category)} · ${esc(i.source)} · ×${i.count} · first ${fmtDT(i.first_seen)} · last ${fmtDT(i.last_seen)}</div>
+  const html = `
+    ${box ? "" : `<div class="row">${sev(i.severity)} ${sev(i.status)} <b dir="auto">${esc(i.title)}</b></div>`}
+    <div class="muted">${box ? sev(i.status) + " · " : ""}${esc(i.category)} · ${esc(i.source)} · ×${i.count} · first ${fmtDT(i.first_seen)} · last ${fmtDT(i.last_seen)}</div>
     <div class="row" style="margin-top:12px">
       ${can("ai_run") ? `<button class="btn primary sm" id="anBtn" ${busyRun ? "disabled" : ""}>✦ ${last ? "Re-analyze" : "Analyze with AI"}</button>
         ${can("admin") && d.runs.some(r => r.status === "done" && r.trigger !== "fix") ? `<button class="btn ok sm" id="fixBtn" ${busyRun ? "disabled" : ""}>🛠 Fix with AI</button>` : ""}
@@ -580,29 +596,31 @@ async function openIssue(id, node) {
     <div id="runBox">${last ? (last.status === "done" ? "" : runHtml(last)) : ""}</div>
     <h4 class="muted">Log samples</h4>
     <div class="transcript">${d.events.slice(0, 12).map(e => `<details><summary>${fmtDT(e.ts)} · ${esc(e.source)} ${e.count > 1 ? "×" + e.count : ""}</summary><pre>${esc(e.message || e.title)}</pre></details>`).join("")}</div>
-    ${d.runs.length > 1 ? `<h4 class="muted">Earlier analyses</h4>` + d.runs.slice(1).map(r => `<div class="muted">${fmtDT(r.ts)} · ${esc(r.status)} · <span dir="auto">${esc((r.summary || r.error || "").slice(0, 200))}</span></div>`).join("") : ""}`);
+    ${d.runs.length > 1 ? `<h4 class="muted">Earlier analyses</h4>` + d.runs.slice(1).map(r => `<div class="muted">${fmtDT(r.ts)} · ${esc(r.status)} · <span dir="auto">${esc((r.summary || r.error || "").slice(0, 200))}</span></div>`).join("") : ""}`;
+  const body = box ? (box.innerHTML = html, box) : modal((node ? nodeName(node) + " · " : "") + "Issue #" + i.id, html);
+  const again = () => openIssue(id, node, box);
   if (last && last.status === "done") {
     const full = await iapi("/api/ai/runs/" + last.id);
     $("runBox").innerHTML = runHtml(full.run, full.actions);
-    bindActions($("runBox"), () => openIssue(id, node));
+    bindActions($("runBox"), again);
   }
-  if ($("anBtn")) $("anBtn").onclick = () => busy($("anBtn"), async () => { await ipost(`/api/issues/${id}/analyze`); toast("AI analysis started"); openIssue(id, node); });
+  if ($("anBtn")) $("anBtn").onclick = () => busy($("anBtn"), async () => { await ipost(`/api/issues/${id}/analyze`); toast("AI analysis started"); again(); });
   if ($("fixBtn")) $("fixBtn").onclick = () => busy($("fixBtn"), async () => {
     if (!confirm("Fix with AI\n\nThe AI will apply safe fixes from the catalog (low / medium risk: restart a service or container, free disk space, …) on " +
       (getNode() !== "0" ? nodeName(getNode()) : "this server") + " now, then check whether the problem is gone.\nHigh-risk changes are never applied; they are listed for you to do manually.\n\nContinue?")) return;
-    await ipost(`/api/issues/${id}/fix`); toast("🛠 AI is fixing…"); openIssue(id, node);
+    await ipost(`/api/issues/${id}/fix`); toast("🛠 AI is fixing…"); again();
   });
-  $$("button[data-st]", body).forEach(b => b.onclick = () => busy(b, async () => { await ipost(`/api/issues/${id}/status`, {status: b.dataset.st}); toast("Updated"); closeModal(); }));
+  $$("button[data-st]", body).forEach(b => b.onclick = () => busy(b, async () => { await ipost(`/api/issues/${id}/status`, {status: b.dataset.st}); toast("Updated"); if (box) { loadInbox(ibOffset); } else closeModal(); }));
   if (busyRun) {                       // refresh only the progress box; reload the whole issue once it finishes
     const tick = async () => {
-      if ($("modal").classList.contains("hidden") || !$("runBox")) return;
+      if ((box ? !box.isConnected : $("modal").classList.contains("hidden")) || !$("runBox")) return;
       let r; try { r = await iapi("/api/ai/runs/" + last.id); } catch (e) { issueTimer = setTimeout(tick, 4000); return; }
       if (["queued", "running"].includes(r.run.status)) { $("runBox").innerHTML = runHtml(r.run); issueTimer = setTimeout(tick, 2000); }
-      else openIssue(id, node);
+      else again();
     };
     issueTimer = setTimeout(tick, 1500);
   }
-  modalOnClose = () => { clearTimeout(issueTimer); if (current === "issues") loadIssues(isOffset); if (current === "inbox") loadInbox(ibOffset); };
+  if (!box) modalOnClose = () => { clearTimeout(issueTimer); if (current === "issues") loadIssues(isOffset); if (current === "inbox") loadInbox(ibOffset); };
 }
 $("askGo").onclick = () => busy($("askGo"), async () => {
   const q = $("askQ").value.trim(); if (!q) return;
@@ -809,15 +827,15 @@ const KINDS = {issue: ["Problems", "i-alert"], login: ["Logins", "i-key"], secur
   resource: ["Resources", "i-cpu"], hardware: ["Hardware", "i-disk"], server: ["Servers", "i-servers"], system: ["System", "i-gear"], ai: ["AI", "i-spark"]};
 const icon = (id, cls = "") => `<svg class="ic ${cls}"><use href="#${id}"/></svg>`;
 let ibKind = "", ibOffset = 0, ibRows = {}, bellLast = null, bellTop = 0;
-const ibQuery = (offset = 0) => qs({state: segValue("ibState"), kind: ibKind, severity: $("ibSev").value, node: $("ibNode").value,
+const ibQuery = (offset = 0) => qs({state: segValue("ibState"), kind: ibKind, severity: $("ibSev").value, node: scope === "all" ? "" : scope,
   q: $("ibQ").value, limit: 50, offset});
 async function loadInbox(offset = 0) {
   ibOffset = offset;
   const res = await api("/api/inbox?" + ibQuery(offset));
   res.rows.forEach(r => ibRows[r.id] = r);
   const total = Object.values(res.counts).reduce((a, b) => a + b, 0);
-  $("inboxKinds").innerHTML = `<a data-k="" class="${ibKind ? "" : "on"}">${icon("i-inbox")}<span>All</span><b>${total || ""}</b></a>` +
-    Object.entries(KINDS).map(([k, [lbl, ic]]) => `<a data-k="${k}" class="${ibKind === k ? "on" : ""}">${icon(ic)}<span>${lbl}</span><b>${res.counts[k] || ""}</b></a>`).join("");
+  $("inboxKinds").innerHTML = `<a data-k="" class="${ibKind ? "" : "on"}"><span>All</span><b>${total || ""}</b></a>` +
+    Object.entries(KINDS).filter(([k]) => res.counts[k] || ibKind === k).map(([k, [lbl, ic]]) => `<a data-k="${k}" class="${ibKind === k ? "on" : ""}">${icon(ic)}<span>${lbl}</span><b>${res.counts[k] || ""}</b></a>`).join("");
   $$("a", $("inboxKinds")).forEach(a => a.onclick = () => { ibKind = a.dataset.k; loadInbox(0); });
   const st = segValue("ibState");
   $("ibList").innerHTML = res.rows.map(ibItem).join("") || `<div class="empty">${icon("i-check", "big")}<b>${st === "unread" ? "All caught up" : "Nothing here"}</b>
@@ -849,7 +867,7 @@ let aiReady = false;
 function bindInbox(root, after) {
   $$(".ib-item", root).forEach(el => {
     const r = ibRows[el.dataset.id];
-    el.onclick = e => { if (!e.target.closest("button")) openEntry(r, after); };
+    el.onclick = e => { if (e.target.closest("button")) return; root === $("ibList") ? expandEntry(r, el, after) : openEntry(r, after); };
     $$("button[data-ib]", el).forEach(b => b.onclick = e => { e.stopPropagation(); ibAction(b.dataset.ib, r, after, b); });
   });
 }
@@ -870,7 +888,14 @@ async function ibAction(a, r, after, btn) {
       if (a === "fix" && !confirm("Fix with AI\n\nThe AI investigates this notification and applies safe fixes (low / medium risk) on " + (r.node_name || "this server") + ", then checks the result. High-risk changes are never applied.\n\nContinue?")) return;
       const x = await post(`/api/inbox/${r.id}/analyze`, {fix: a === "fix"});
       if (!r.acked) post("/api/inbox/ack", {ids: [r.id]}).catch(() => {});
-      openIssue(x.issue_id, x.node_id);
+      const row = current === "inbox" && $(`#ibList .ib-item[data-id="${r.id}"]`);
+      if (row) {
+        r.issue_id = x.node_id ? r.issue_id : x.issue_id;
+        if (x.node_id) r.meta.remote_issue_id = x.issue_id;
+        $$(".ib-panel", $("ibList")).forEach(p => p.remove());
+        const panel = document.createElement("div"); panel.className = "ib-panel"; row.classList.add("open"); row.after(panel);
+        openIssue(x.issue_id, x.node_id, panel);
+      } else openIssue(x.issue_id, x.node_id);
       return;
     } else if (a === "issue") { openEntry(r, after); return; }
     else if (a === "menu") { ibMenu(r, after, btn); return; }
@@ -888,6 +913,29 @@ function ibMenu(r, after, btn) {
   pop.style.top = (b.bottom + 4 + scrollY) + "px"; pop.style.left = Math.max(8, b.right - pop.offsetWidth + scrollX) + "px";
   $$("button", pop).forEach(x => x.onclick = () => { pop.remove(); ibAction(x.dataset.a, r, after); });
   setTimeout(() => document.addEventListener("click", function h(e) { if (!pop.contains(e.target)) { pop.remove(); document.removeEventListener("click", h); } }), 0);
+}
+// Problems page: the details + AI result open right under the row (one at a time)
+async function expandEntry(r, el, after) {
+  const open = el.nextElementSibling && el.nextElementSibling.classList.contains("ib-panel");
+  $$(".ib-panel", $("ibList")).forEach(p => p.remove());
+  $$(".ib-item.open", $("ibList")).forEach(x => x.classList.remove("open"));
+  clearTimeout(issueTimer);
+  if (open) return;
+  el.classList.add("open");
+  const panel = document.createElement("div"); panel.className = "ib-panel"; panel.innerHTML = '<div class="muted">Loading…</div>';
+  el.after(panel);
+  if (!r.acked) post("/api/inbox/ack", {ids: [r.id]}).then(() => { el.classList.add("read"); r.acked = 1; pollBell(); }).catch(() => {});
+  const iid = r.issue_id && !r.node_id ? r.issue_id : r.node_id && r.meta.remote_issue_id ? r.meta.remote_issue_id : null;
+  if (iid) return openIssue(iid, r.node_id || null, panel).catch(e => panel.innerHTML = `<div class="banner err">${esc(e.message)}</div>`);
+  const m = r.meta || {}, [klbl] = KINDS[r.kind] || KINDS.system;
+  const facts = [["Type", klbl], ["Server", esc(r.node_name || nodeName(0))], ["Source", esc(r.source)], ["First", fmtDT(r.ts)], ["Last", fmtDT(r.last_ts || r.ts)], ["Count", "×" + (r.count || 1)]];
+  if (m.user) facts.push(["User", esc(m.user)]);
+  if (m.ip) facts.push(["IP address", `<code>${esc(m.ip)}</code>${m.new_ip ? " " + sev("warning", "new") : ""}`]);
+  panel.innerHTML = `<div class="kv">${facts.map(([k, v]) => `<span>${k}</span><div>${v}</div>`).join("")}</div>
+    <pre class="mono entry-msg" dir="auto">${esc(r.message)}</pre><div class="row" id="panelActs"></div>`;
+  const acts = $("panelActs");
+  acts.innerHTML = ibItem(r).match(/<div class="ib-actions">([\s\S]*)<\/div><\/div>$/)[1].replace(/<button class="icon-btn" data-ib="(un)?ack"[\s\S]*?<\/button>/, "");
+  $$("button[data-ib]", acts).forEach(b => b.onclick = () => ibAction(b.dataset.ib, r, after, b));
 }
 function openEntry(r, after) {
   if (!r.acked) post("/api/inbox/ack", {ids: [r.id]}).then(() => { pollBell(); after && after(); }).catch(() => {});
@@ -949,7 +997,26 @@ $("ibAckAll").onclick = () => busy($("ibAckAll"), async () => {
 bindSeg("ibState", () => loadInbox(0));
 ["ibSev", "ibNode"].forEach(id => $(id).onchange = () => loadInbox(0));
 $("ibQ").onkeydown = e => { if (e.key === "Enter") loadInbox(0); };
-loaders.inbox = () => loadInbox(0);// =============== users & audit (admin) ===============
+loaders.inbox = () => loadInbox(0);
+$("ibAsk").onclick = () => {
+  const where = scope === "all" ? nodeName(0) : nodeName(scope);
+  modal("Ask the AI", `<p class="muted">About <b>${esc(where)}</b>${scope === "all" && NODES.length > 1 ? " (choose another server with the tabs on top)" : ""}. The AI may run read-only diagnostic commands there.</p>
+    <div class="row"><input id="askQ2" class="grow" dir="auto" placeholder="e.g. Why is the disk filling up? Is nginx healthy?"><button class="btn primary" id="askGo2">Ask</button></div><div id="askOut2"></div>`);
+  $("askQ2").focus();
+  const go2 = () => busy($("askGo2"), async () => {
+    const q = $("askQ2").value.trim(); if (!q) return;
+    const r = await post("/api/ai/ask", {question: q});
+    $("askOut2").innerHTML = runHtml({status: "queued", ts: Date.now() / 1000, id: r.run_id});
+    const poll = async () => {
+      if ($("modal").classList.contains("hidden")) return;
+      const d = await api("/api/ai/runs/" + r.run_id);
+      $("askOut2").innerHTML = runHtml(d.run, d.actions); bindActions($("askOut2"), poll);
+      if (["queued", "running"].includes(d.run.status)) setTimeout(poll, 2000);
+    };
+    setTimeout(poll, 1500);
+  });
+  $("askGo2").onclick = go2; $("askQ2").onkeydown = e => { if (e.key === "Enter") go2(); };
+};// =============== users & audit (admin) ===============
 async function loadUsers() {
   const d = await api("/api/users");
   PERMS = d.permissions;
@@ -998,6 +1065,7 @@ async function loadAuditLog(offset = 0) {
 }
 $("auQ").onkeydown = e => { if (e.key === "Enter") loadAuditLog(0); };
 loaders.users = loadUsers;
+loaders.audit = () => loadAuditLog(0);
 
 // =============== account (own) ===============
 function openAccount() {
@@ -1036,11 +1104,14 @@ const SECTIONS = [
     max_runs_per_hour: "Max automatic analyses / hour", max_diagnostics: "Max diagnostic commands per analysis",
     redact_secrets: "Redact secrets before sending", refusal_fallback: "Server-side fallback if the model declines",
     allow_custom_commands: "Allow AI to propose custom shell commands (always need approval)", auto_actions: ["Actions allowed in Auto mode", "catalog"]}],
-  ["alerts", "Alerts & Telegram", "Create a bot with @BotFather, paste the token, send /id to your bot to get the chat id. Several chat ids: comma separated.", {
-    min_severity: ["Notify from severity", SEVS], cooldown_seconds: "Same-alert cooldown (s)", telegram_token: "Telegram bot token",
-    telegram_chat_id: "Telegram chat id(s)", telegram_proxy: "Telegram HTTP proxy (optional)", webhook_url: "Webhook URL (Slack/Discord/n8n…)"}],
-  ["logins", "Login notifications", "SSH / RDP / console logins always appear in the Inbox. Telegram: 'new' sends only the ones worth a look — a new IP for that user, root, or outside the trusted networks; logins from trusted networks are recorded quietly. Quiet hours (e.g. 23-7) hold back routine logins at night; unusual ones still come through. Repeated logins of the same user + IP are grouped.", {
-    enabled: "Record logins in the Inbox", telegram: ["Send to Telegram", ["new", "all", "off"]], trusted_networks: "Trusted networks (IP or CIDR, one per line)",
+  ["alerts", "Telegram & webhook", "One bot for all servers. Create it with @BotFather, paste the token, send /start to the bot and /id to get the chat id (several: comma separated). Webhook: any URL that accepts JSON (Slack, Discord, n8n…).", {
+    telegram_token: "Telegram bot token", telegram_chat_id: "Telegram chat id(s)", telegram_proxy: "Telegram HTTP proxy (optional)", webhook_url: "Webhook URL (optional)"}],
+  ["mattermost", "Mattermost", "Notifications only. In Mattermost: Integrations → Incoming Webhooks → Add Incoming Webhook, then paste its URL here. Nothing has to reach this dashboard from Mattermost.", {
+    enabled: "Send to Mattermost", webhook_url: "Incoming webhook URL", channel: "Channel (optional, e.g. ops)", username: "Post as (optional)", proxy: "HTTP proxy (optional)"}],
+  ["notifications", "What goes where", "The Inbox always gets everything. Choose which kinds of entries are also sent to each channel. Each Telegram user can additionally narrow down their own messages in the bot (🔔 Notifications).", {
+    daily_hour: "Daily summary at (hour 0-23, -1 = off)"}],
+  ["logins", "Login notifications", "SSH / RDP / console logins always appear in the Inbox. 'new' notifies only the ones worth a look — a new IP for that user, root, or outside the trusted networks (channels: the table above). Logins from trusted networks are recorded quietly. Quiet hours (e.g. 23-7) hold back routine logins at night; unusual ones still come through. Repeated logins of the same user + IP are grouped.", {
+    enabled: "Record logins in the Inbox", telegram: ["Notify about logins", ["new", "off"]], trusted_networks: "Trusted networks (IP or CIDR, one per line)",
     quiet_hours: "Quiet hours (e.g. 23-7, empty = off)", group_minutes: "Group repeated logins within (minutes)"}],
   ["security", "Security", "Allowed networks: only these IPs/CIDRs may open the dashboard (empty = everyone). Locked out? run: python -m app.cli clear-allowlist", {
     session_hours: "Session lifetime (hours)", idle_minutes: "Logout after idle (minutes)", require_2fa_admin: "Require 2FA for admins", allowed_networks: "Allowed networks (one per line)"}],
@@ -1067,12 +1138,30 @@ function fieldHtml(sec, k, spec, v) {
   const type = typeof v === "number" ? "number" : /token|api_key/.test(k) ? "password" : "text";
   return `<label${String(v).length > 40 || opts !== null ? ' class="full"' : ""}>${esc(label)}<input id="${id}" type="${type}" value="${esc(v)}" autocomplete="off"></label>`;
 }
+// Settings are grouped: one category at a time
+const SET_CATS = [["notifications", "Notifications", ["alerts", "mattermost", "notifications", "logins"]], ["ai", "AI assistant", ["ai"]],
+  ["security", "Security", ["security", "network"]], ["general", "General", ["general", "retention_days"]],
+  ["advanced", "Advanced", ["thresholds", "docker", "backup", "logs", "audit", "metrics"]]];
+const ROUTE_CATS = [["down", "Server down / back up"], ["critical", "Critical problems"], ["error", "Errors"], ["warning", "Warnings"],
+  ["login_new", "SSH login — new IP / root"], ["login_routine", "SSH login — routine"], ["ai", "AI reports, fixes to approve"], ["daily", "Daily summary"]];
+let setCat = localStorage.getItem("sm-setcat") || "notifications";
+function routingCard() {
+  const r = settings.routing || {};
+  return `<div class="card" id="set-routing"><h3>Channels per kind</h3><table class="rtable route"><tr><th></th><th>Inbox</th><th>Telegram</th><th>Mattermost</th><th>Webhook</th></tr>
+    ${ROUTE_CATS.map(([c, lbl]) => `<tr><td>${lbl}</td><td><span class="tgl on dis" title="always"><i></i></span></td>${["telegram", "mattermost", "webhook"].map(ch =>
+      `<td><span class="tgl rt ${(r[c] || {})[ch] ? "on" : ""}" data-c="${c}" data-ch="${ch}"><i></i></span></td>`).join("")}</tr>`).join("")}</table></div>`;
+}
 function renderSettings() {
   const remote = getNode() !== "0" ? `<div class="banner warn">You are editing the settings of <b>${esc(nodeName(getNode()))}</b>. Its AI settings are copied from this dashboard automatically (edit them on <a id="toLocal">this server</a>); alerts are sent by this dashboard.</div>` : "";
-  $("settingsForms").innerHTML = remote + `<nav class="set-nav">${SECTIONS.map(([sec, title]) => `<a data-sec="${sec}">${esc(title.replace(/^✦ /, ""))}</a>`).join("")}</nav>` + SECTIONS.map(([sec, title, hint, fields]) => `<div class="card" id="set-${sec}"><h3>${esc(title)}${sec === "alerts" ? '<span class="grow"></span><button class="btn sm" id="testAlert2" type="button">Send test alert</button>' : ""}</h3>
-    <div class="form">${hint ? `<p class="hint">${esc(hint)}</p>` : ""}${Object.entries(fields).map(([k, spec]) => fieldHtml(sec, k, spec, settings[sec][k])).join("")}</div></div>`).join("");
-  $("testAlert2").onclick = async () => { await post("/api/alerts/test"); toast("Test alert sent"); };
-  $$(".set-nav a").forEach(a => a.onclick = () => $("set-" + a.dataset.sec).scrollIntoView({behavior: "smooth", block: "start"}));
+  if (!SET_CATS.some(c => c[0] === setCat)) setCat = "notifications";
+  const inCat = SET_CATS.find(c => c[0] === setCat)[2];
+  $("settingsForms").innerHTML = remote + `<nav class="set-nav">${SET_CATS.map(([c, t]) => `<a data-cat="${c}" class="${c === setCat ? "on" : ""}">${t}</a>`).join("")}</nav>` +
+    SECTIONS.map(([sec, title, hint, fields]) => `<div class="card ${inCat.includes(sec) ? "" : "hidden"}" id="set-${sec}"><h3>${esc(title)}${sec === "alerts" ? '<span class="grow"></span><button class="btn sm" id="testAlert2" type="button">Send test alert</button>' : ""}</h3>
+    <div class="form">${hint ? `<p class="hint">${esc(hint)}</p>` : ""}${Object.entries(fields).map(([k, spec]) => fieldHtml(sec, k, spec, settings[sec][k])).join("")}</div></div>` +
+    (sec === "notifications" ? `<div class="${inCat.includes(sec) ? "" : "hidden"}">${routingCard()}</div>` : "")).join("");
+  $("testAlert2").onclick = async () => { await post("/api/alerts/test"); toast("Test alert sent to the channels that get critical problems"); };
+  $$(".set-nav a").forEach(a => a.onclick = () => { settings = collectSettings(); setCat = a.dataset.cat; localStorage.setItem("sm-setcat", setCat); renderSettings(); });
+  $$(".tgl.rt").forEach(t => t.onclick = () => t.classList.toggle("on"));
   if ($("toLocal")) $("toLocal").onclick = () => setNode("0");
   augmentAI();
 }
@@ -1137,6 +1226,8 @@ function collectSettings() {
     const el = $(id);
     out[sec][k] = typeof v === "boolean" ? el.checked : Array.isArray(v) ? el.value.split("\n").map(x => x.trim()).filter(Boolean) : typeof v === "number" ? Number(el.value) : el.value;
   }
+  if ($$(".tgl.rt").length) { out.routing = JSON.parse(JSON.stringify(settings.routing || {}));
+    $$(".tgl.rt").forEach(t => { (out.routing[t.dataset.c] = out.routing[t.dataset.c] || {})[t.dataset.ch] = t.classList.contains("on"); }); }
   return out;
 }
 async function loadSettings() {
@@ -1405,26 +1496,98 @@ function setNode(id, reload = true) {
   document.cookie = `sm_node=${id}; path=/; SameSite=Strict${location.protocol === "https:" ? "; Secure" : ""}`;
   if (reload) location.reload();
 }
+// switch the server tab on top without reloading the page
+function setScope(id) {
+  id = String(id);
+  if (id !== "all" && !NODES.some(n => String(n.id) === id)) id = "all";
+  scope = id; localStorage.setItem("sm-scope", id);
+  setNode(id === "all" ? "0" : id, false);
+  for (const k of Object.keys(liveBuf)) liveBuf[k].length = 0;           // charts belong to the previous server
+  for (const k of Object.keys(gpuBuf)) Reflect.deleteProperty(gpuBuf, k);
+  gpuSeen = false;
+  if (current === "inbox") $("ibNode").value = id === "all" ? "" : id;
+  renderSrvTabs(); renderNav();
+  go(current || "overview");
+  pollLive();
+}
+const nodeState = n => n.local ? (n.worst >= 3 ? "err" : n.worst ? "warn" : "ok")
+  : n.online === false ? "off" : n.online == null ? "unk" : n.worst >= 3 ? "err" : n.worst ? "warn" : "ok";
+function renderSrvTabs() {
+  const show = NODES.length > 1;
+  $("srvTabs").innerHTML = show ? [`<a class="srv-tab ${scope === "all" ? "on" : ""}" data-scope="all"><svg class="ic"><use href="#i-grid"/></svg>All servers</a>`]
+    .concat(NODES.map(n => `<a class="srv-tab ${scope === String(n.id) ? "on" : ""}" data-scope="${n.id}" title="${esc(n.hostname || n.name)}">
+      <span class="sdot s-${nodeState(n)}"></span>${esc(n.name)}${n.mode === "outbound" ? '<span class="via">remote</span>' : ""}</a>`)).join("")
+    : `<b class="single-title">${esc(GROUP_TITLES[(TABS[current] || {}).group] || "")}</b>`;
+  $$("[data-scope]", $("srvTabs")).forEach(a => a.onclick = () => setScope(a.dataset.scope));
+}
+// ---------- "All servers": what is going on, at one look ----------
+function sparkSvg(vals, color, w = 96, h = 24) {
+  const v = vals.filter(x => x != null);
+  if (v.length < 2) return `<svg width="${w}" height="${h}"></svg>`;
+  const d = vals.map((y, i) => y == null ? "" : (i && vals[i - 1] != null ? "L" : "M") + (i * w / (vals.length - 1)).toFixed(1) + " " + (h - 1 - y / 100 * (h - 2)).toFixed(1)).join("");
+  return `<svg width="${w}" height="${h}"><path d="${d}" fill="none" stroke="${color}" stroke-width="1.6"/></svg>`;
+}
+function fleetCard(n, compact) {
+  const l = n.live || {}, st = nodeState(n), h = n.hist || [];
+  const head = `<div class="fc-head"><span class="sdot s-${st}"></span><b>${esc(n.name)}</b><span class="grow"></span>
+    ${st === "off" ? sev("critical", "offline") : n.problems ? sev(n.worst >= 3 ? "critical" : n.worst >= 2 ? "error" : "warning", n.problems + " problem" + (n.problems > 1 ? "s" : "")) : '<span class="muted">✓ all good</span>'}</div>
+    <div class="muted fc-sub">${esc(l.os || n.hostname || "")}${n.local ? " · this dashboard" : n.mode === "outbound" ? " · remote" : ""}</div>`;
+  if (st === "off") return `<div class="card fc bad" data-scope="${n.id}">${head}
+    <div class="fc-off">No contact for ${n.down_since ? fmtDur(Date.now() / 1000 - n.down_since) : "a while"}.<br><span class="muted">${esc((n.error || "").slice(0, 140))}</span></div>
+    <div class="fc-foot"><span>last seen <b>${n.last_seen ? ago(n.last_seen) : "never"}</b></span></div></div>`;
+  const row = (lbl, val, idx) => val == null ? "" : `<div class="fc-m"><span class="muted">${lbl}</span><div class="bar"><i style="width:${val}%;background:${pctColor(val)}"></i></div>
+    ${compact ? "" : sparkSvg(h.map(x => x[idx]), pctColor(val))}<b style="color:${pctColor(val)}">${Math.round(val)}%</b></div>`;
+  return `<div class="card fc ${st === "err" ? "bad" : st === "warn" ? "warn" : ""}" data-scope="${n.id}">${head}
+    ${row("CPU", l.cpu, 1)}${row("RAM", l.mem, 2)}${row("Disk", l.disk, 3)}${row("GPU", l.gpu, 4)}
+    ${compact ? "" : `<div class="fc-foot"><span>containers <b>${l.docker && l.docker.available ? l.docker.running + "/" + l.docker.total : "–"}</b></span>
+      <span>temp <b>${l.temp != null ? Math.round(l.temp) + "°" : "–"}</b></span><span>up <b>${l.uptime ? fmtDur(l.uptime).split(" ")[0] : "–"}</b></span>
+      <span class="grow"></span><span>${n.local || n.online ? "live" : ""}</span></div>`}</div>`;
+}
+async function renderFleet() {
+  if (!NODES.length) await loadNodes();
+  const order = {err: 0, off: 1, warn: 2, unk: 3, ok: 4};
+  const ns = [...NODES].sort((a, b) => order[nodeState(a)] - order[nodeState(b)] || a.name.localeCompare(b.name));
+  const cnt = k => NODES.filter(n => k.includes(nodeState(n))).length;
+  $("fleetSum").innerHTML = `<span class="big">${NODES.length} server${NODES.length > 1 ? "s" : ""}</span>
+    <span class="pill"><span class="sdot s-ok"></span>${cnt(["ok"])} healthy</span>
+    ${cnt(["warn", "err"]) ? `<span class="pill"><span class="sdot s-warn"></span>${cnt(["warn", "err"])} need attention</span>` : ""}
+    ${cnt(["off"]) ? `<span class="pill"><span class="sdot s-off"></span>${cnt(["off"])} offline</span>` : ""}`;
+  $("fleetGrid").innerHTML = ns.map(n => fleetCard(n)).join("");
+  $$("[data-scope]", $("fleetGrid")).forEach(el => el.onclick = () => setScope(el.dataset.scope));
+  // needs attention: unread warning+ problems across all servers, plus offline servers
+  let rows = [];
+  if (can("alerts")) try { rows = (await api("/api/inbox?state=unread&severity=warning,error,critical&limit=6")).rows; } catch (e) {}
+  rows.forEach(r => ibRows[r.id] = r);
+  const off = NODES.filter(n => nodeState(n) === "off");
+  $("fleetAttn").classList.toggle("hidden", !rows.length && !off.length);
+  $("fleetAttnList").innerHTML = off.map(n => `<div class="attn-row" data-scope="${n.id}"><span class="sdot s-off"></span><b>${esc(n.name)}</b><span>offline for ${n.down_since ? fmtDur(Date.now() / 1000 - n.down_since) : "a while"}</span><span class="grow"></span></div>`).join("") +
+    rows.map(r => `<div class="attn-row" data-entry="${r.id}">${sev(r.severity)}<b>${esc(r.node_name || nodeName(0))}</b><span class="t" dir="auto">${esc(r.title || r.message)}</span><span class="grow"></span><span class="muted">${ago(r.last_ts || r.ts)}</span></div>`).join("");
+  $$("[data-entry]", $("fleetAttnList")).forEach(el => el.onclick = () => openEntry(ibRows[el.dataset.entry], () => renderFleet()));
+  $$("[data-scope]", $("fleetAttnList")).forEach(el => el.onclick = () => setScope(el.dataset.scope));
+}
+function renderPick(title) {
+  $("pickTitle").textContent = title + " — choose a server";
+  $("pickGrid").innerHTML = NODES.map(n => fleetCard(n, true)).join("");
+  $$("[data-scope]", $("pickGrid")).forEach(el => el.onclick = () => setScope(el.dataset.scope));
+}
 let NODES = [];
 const nodeName = id => (NODES.find(n => String(n.id) === String(id)) || {}).name || "server #" + id;
 async function loadNodes() {
   if (!can("nodes")) return;
   let d; try { d = await api("/api/nodes"); } catch (e) { return; }
   NODES = d.nodes;
+  if (NODES.length <= 1 && scope !== "0") { scope = "0"; localStorage.setItem("sm-scope", "0"); }   // one server: no tabs, no fleet page
   const cur = getNode();
-  if (cur !== "0" && !NODES.some(n => String(n.id) === cur)) { setNode("0"); return; }
-  const sel = $("nodeSel");
-  sel.innerHTML = NODES.map(n => `<option value="${n.id}" ${String(n.id) === cur ? "selected" : ""}>${n.local ? "⌂" : n.online ? "●" : "○"} ${esc(n.name)}${n.local ? " (this server)" : n.online === false ? " — offline" : ""}</option>`).join("");
-  sel.classList.toggle("hidden", NODES.length < 2);
-  sel.classList.toggle("remote", cur !== "0");
-  document.body.classList.toggle("remote", cur !== "0");
+  if (cur !== "0" && !NODES.some(n => String(n.id) === cur)) setNode("0", false);
+  if (scope !== "all" && !NODES.some(n => String(n.id) === scope)) { setScope("all"); return; }
+  renderSrvTabs();
   const off = NODES.filter(n => n.online === false).length; $("bNodes").textContent = off ? off + " offline" : "";
   const ib = $("ibNode"), icur = ib.value;
   ib.innerHTML = '<option value="">All servers</option>' + NODES.map(n => `<option value="${n.local ? 0 : n.id}" ${String(n.local ? 0 : n.id) === icur ? "selected" : ""}>${esc(n.name)}</option>`).join("");
-  ib.classList.toggle("hidden", NODES.length < 2);
+  ib.classList.add("hidden");                       // the server tab on top decides which server's problems are shown
   if (current === "servers") renderNodes();
+  if (current && TABS[current].group === "overview" && !scoped()) renderFleet();
 }
-$("nodeSel").onchange = () => setNode($("nodeSel").value);
 function renderNodes() {
   const admin = can("admin"), cur = getNode();
   $("nodeGrid").innerHTML = NODES.map(n => {
@@ -1432,23 +1595,25 @@ function renderNodes() {
     const bar = (lbl, p) => p == null ? "" : `<div class="meter"><span class="muted">${lbl}</span><div class="bar"><i style="width:${p}%;background:${pctColor(p)}"></i></div><b>${Math.round(p)}%</b></div>`;
     return `<div class="card node ${String(n.id) === cur ? "current" : ""}" data-open="${n.id}">
       <div class="node-head"><span class="dot ${n.local || n.online ? "running" : "exited"}"></span><b>${esc(n.name)}</b>
-        ${sev(st, n.local ? "this server" : n.online ? "online" : n.online === false ? "offline" : "checking…")}${String(n.id) === cur ? '<span class="tag">viewing</span>' : ""}</div>
+        ${sev(st, n.local ? "this server" : n.online ? "online" : n.online === false ? "offline" : "checking…")}${n.mode === "outbound" ? '<span class="tag">connects out</span>' : ""}${String(n.id) === cur ? '<span class="tag">viewing</span>' : ""}</div>
       <div class="muted">${esc(l.hostname || n.hostname || "")}${l.os ? " · " + esc(l.os) : ""}${n.address ? ` · <span class="mono">${esc(n.address)}:${n.port}</span>` : ""}${n.version ? " · v" + esc(n.version) : ""}</div>
       ${n.online === false && !n.local ? `<div class="banner err">${esc(n.error || "unreachable")}<br><small>last seen ${n.last_seen ? ago(n.last_seen) : "never"}</small></div>` : `
       ${bar("CPU", l.cpu)}${bar("RAM", l.mem)}${bar("Disk /", l.disk)}
       <div class="node-stats"><span>Issues <b>${l.open_issues ?? "–"}</b></span><span>Alerts <b>${l.unacked_alerts ?? "–"}</b></span>
         <span>Fixes to approve <b>${l.pending_actions ?? "–"}</b></span><span>Containers <b>${l.docker && l.docker.available ? l.docker.running + "/" + l.docker.total : "–"}</b></span>
         ${l.gpus ? `<span>GPUs <b>${l.gpus}</b></span>` : ""}${l.uptime ? `<span>Up <b>${fmtDur(l.uptime)}</b></span>` : ""}</div>`}
-      ${admin && !n.local ? `<div class="row node-act"><button class="btn sm" data-ren="${n.id}">Rename / address</button><button class="btn sm danger" data-del="${n.id}">Remove</button></div>` : ""}
+      ${admin && !n.local ? `<div class="row node-act">${n.version && ME_VERSION && n.version !== ME_VERSION ? `<button class="btn sm ok" data-upd="${n.id}">⬆ Update to v${esc(ME_VERSION)}</button>` : ""}
+        <button class="btn sm" data-ren="${n.id}">Rename / address</button><button class="btn sm danger" data-del="${n.id}">Remove</button></div>` : ""}
     </div>`;
   }).join("");
-  $$("[data-open]", $("nodeGrid")).forEach(el => el.onclick = e => { if (e.target.closest("button")) return; if (el.dataset.open !== getNode()) setNode(el.dataset.open); else go("overview"); });
+  $$("[data-open]", $("nodeGrid")).forEach(el => el.onclick = e => { if (e.target.closest("button")) return; setScope(el.dataset.open); go("overview"); });
   $$("[data-del]").forEach(b => b.onclick = () => busy(b, async () => {
     if (!confirm(`Remove server "${nodeName(b.dataset.del)}"?\nThe hub forgets its certificate; the agent is told to wipe its keys.`)) return;
     const r = await api("/api/nodes/" + b.dataset.del, {method: "DELETE"});
     toast(`Removed ${r.removed}${r.agent_wiped ? "" : " (agent was offline: uninstall it there)"}`, 6000); loadNodes();
   }));
   $$("[data-ren]").forEach(b => b.onclick = () => editNode(NODES.find(n => String(n.id) === b.dataset.ren)));
+  $$("[data-upd]").forEach(b => b.onclick = () => busy(b, () => updateCommand(NODES.find(n => String(n.id) === b.dataset.upd))));
 }
 function editNode(n) {
   modal("Server: " + n.name, `<div class="form">
@@ -1462,30 +1627,52 @@ function editNode(n) {
     toast("Saved"); closeModal(); loadNodes();
   });
 }
+$("addSrvBtn").onclick = () => $("addNode").click();
 $("addNode").onclick = () => {
-  modal("Add a server", `<p>The new server gets Didban as an <b>agent</b> (no dashboard of its own). It is shown here, and all its data, AI analyses and alerts come to this dashboard.</p>
+  modal("Add a server", `<p>The new server gets Didban as an <b>agent</b> (no dashboard of its own). Its data, problems and AI analyses all come to this dashboard.</p>
+    <div class="modes"><div class="mode on" data-m="direct"><b>Same network (LAN)</b><span class="muted">This dashboard connects to the server. Port 8444 is opened there, only for this dashboard.</span></div>
+      <div class="mode" data-m="outbound"><b>Anywhere (Internet / NAT)</b><span class="muted">The server connects <i>out</i> to this dashboard. Nothing is opened on the server. This dashboard needs an address the server can reach.</span></div></div>
     <div class="form"><label>Name<input id="anName" placeholder="e.g. db-server-1"></label>
-    <label class="full">This dashboard's address, as the new server can reach it (LAN IP)<input id="anUrl" value="${esc(location.origin)}"></label></div>
+    <label class="full"><span id="anUrlLbl">This dashboard's address, as the new server reaches it (LAN IP)</span><input id="anUrl" value="${esc(location.origin)}"></label></div>
     <div class="row"><button class="btn primary" id="anGo">Create join command</button></div><div id="anOut"></div>`);
+  let mode = "direct";
+  $$(".mode", $("modalBody")).forEach(m => m.onclick = () => {
+    mode = m.dataset.m; $$(".mode", $("modalBody")).forEach(x => x.classList.toggle("on", x === m)); $("anOut").innerHTML = "";
+    $("anUrlLbl").textContent = mode === "outbound" ? "This dashboard's address as the server reaches it (public IP / domain, e.g. https://mon.example.com:8443)"
+      : "This dashboard's address, as the new server reaches it (LAN IP)";
+  });
   $("anGo").onclick = () => busy($("anGo"), async () => {
     const url = $("anUrl").value.trim().replace(/\/+$/, "");
     if (!/^https:\/\//.test(url)) throw new Error("the address must start with https://");
-    const t = await post("/api/nodes/token", {name: $("anName").value});
+    const t = await post("/api/nodes/token", {name: $("anName").value, mode});
+    const out = mode === "outbound" ? " --outbound" : "";
     const cmd = `curl -fsSk --pinnedpubkey '${t.pin}' '${url}/api/public/agent/install.sh?t=${t.token}' | sudo bash`;
-    const manual = `sudo bash install.sh --join '${url}' --token '${t.token}' --fp '${t.fp}'`;
+    const manual = `sudo bash install.sh --join '${url}' --token '${t.token}' --fp '${t.fp}'${out}`;
+    const gh = `curl -fsSL https://raw.githubusercontent.com/rezawojdani/didban-servermon/main/get.sh | sudo bash -s -- --join '${url}' --token '${t.token}' --fp '${t.fp}'${out}`;
     $("anOut").innerHTML = `<h4>Run this on the new server <span class="muted">(valid for 1 hour, works once)</span></h4>
       <pre class="mono" id="anCmd">${esc(cmd)}</pre><div class="row"><button class="btn sm primary" id="anCopy">Copy command</button></div>
-      <p class="hint">It downloads Didban <b>from this dashboard</b> (no internet and no file copying needed), installs it as an agent and joins.
-        The download is pinned to this dashboard's HTTPS key, so nobody in between can swap it. Needs <code>curl</code>; Docker is used if installed.</p>
-      <details><summary class="muted">No curl, or installing from a copied folder / offline bundle?</summary>
-        <p class="hint">Inside the Didban folder on the new server run:</p><pre class="mono">${esc(manual)}</pre></details>      <p class="muted">Waiting for the server to join…</p>`;
+      <p class="hint">Downloads Didban <b>from this dashboard</b> (no internet and no file copying needed), installs it as an agent and joins.
+        The download is pinned to this dashboard's HTTPS key, so nobody in between can swap it.${mode === "outbound" ? " The server then keeps one outgoing, encrypted connection to this dashboard." : ""}</p>
+      <details><summary class="muted">Install from GitHub instead, or from a copied folder / offline bundle</summary>
+        <p class="hint">From GitHub (the new server needs internet):</p><pre class="mono">${esc(gh)}</pre>
+        <p class="hint">Inside a Didban folder or offline bundle on the new server:</p><pre class="mono">${esc(manual)}</pre></details>
+      <p class="muted">Waiting for the server to join…</p>`;
     $("anCopy").onclick = () => navigator.clipboard.writeText(cmd).then(() => toast("Copied"), () => toast("Select the text and copy it"));
     const before = NODES.length, until = Date.now() + 3600e3;
     const wait = async () => { if ($("modal").classList.contains("hidden") || Date.now() > until) return; await loadNodes();
-      if (NODES.length > before) { toast("✔ Server joined: " + NODES[NODES.length - 1].name, 6000); closeModal(); go("servers"); return; } setTimeout(wait, 4000); };
+      if (NODES.length > before) { toast("✔ Server joined: " + NODES[NODES.length - 1].name, 6000); closeModal(); setScope(NODES[NODES.length - 1].id); go("overview"); return; } setTimeout(wait, 4000); };
     setTimeout(wait, 4000);
   });
 };
+// agents on an older version: one command updates them (it keeps them joined)
+async function updateCommand(n) {
+  const t = await post("/api/nodes/token", {name: "update " + n.name, mode: n.mode});
+  const cmd = `curl -fsSk --pinnedpubkey '${t.pin}' '${location.origin}/api/public/agent/install.sh?t=${t.token}' | sudo bash`;
+  modal("Update " + n.name, `<p>Run on <b>${esc(n.name)}</b> (it has v${esc(n.version || "?")}, this dashboard v${esc(ME_VERSION)}). It installs this dashboard's version and stays joined. Valid for 1 hour.</p>
+    <pre class="mono">${esc(cmd)}</pre><div class="row"><button class="btn sm primary" id="upCopy">Copy command</button></div>
+    <p class="hint">If the server cannot reach this address, use the address it can reach, or update from GitHub:<br><code>curl -fsSL https://raw.githubusercontent.com/rezawojdani/didban-servermon/main/get.sh | sudo bash</code></p>`);
+  $("upCopy").onclick = () => navigator.clipboard.writeText(cmd).then(() => toast("Copied"));
+}
 loaders.servers = () => { renderNodes(); loadNodes(); };
 
 // =============== export (JSON / Markdown / CSV) ===============
@@ -1519,8 +1706,11 @@ function setupExports() {
   const me = await api("/api/auth/me");
   ME = me.user; PERMS = me.permissions;
   $("appName").textContent = me.app_name; document.title = me.app_name;
-  if (getNode() !== "0" && !can("nodes")) setNode("0", false);
+  if (!can("nodes")) { scope = "0"; setNode("0", false); }
   await loadNodes();
+  if (scope !== "all" && !NODES.some(n => String(n.id) === scope)) scope = NODES.length > 1 ? "all" : "0";
+  setNode(scope === "all" ? "0" : scope, false);
+  renderSrvTabs();
   setupExports();
   await loadLayout();
   $("me").textContent = ME.username;

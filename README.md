@@ -17,14 +17,17 @@
 
 | | |
 |---|---|
-| **Overview** | CPU, memory, disks, temperatures, network, processes, GPUs. Live and historical, with a customizable layout |
-| **Inbox and bell** | One place for everything that needs attention, from every server: problems, alerts, SSH logins, security findings, Docker, hardware and server health. Repeated events are grouped. Entries can be acknowledged, snoozed or muted |
-| **AI on every entry** | *Analyze* explains the cause and the fix. *Fix with AI* applies safe catalog fixes, then verifies that the problem is gone. Works with Claude, any OpenAI-compatible API, or a local Ollama |
+| **All servers at a glance** | One tab per server on top. **All servers** shows a card per server (status, CPU / RAM / disk / GPU with a 1-hour mini chart, problems, containers), worst first, plus a short *Needs attention* list |
+| **Overview** | Per server: CPU, memory, disks, temperatures, network, processes, GPUs. Live and historical, with a customizable layout |
+| **Problems and bell** | One list for everything that needs attention, from every server: problems, alerts, SSH logins, security findings, Docker, hardware and server health. Repeated lines are grouped; harmless warnings are filtered out. Acknowledge, snooze or mute; details open right under the entry |
+| **AI that shows its evidence** | *Analyze* gives a verdict first (**no action needed / action needed / unclear**) and must quote the log lines it relies on; quotes that are not in the logs are flagged and never acted on. *Fix with AI* applies safe catalog fixes, then verifies the result. Cancel button and a time limit per run. Claude, any OpenAI-compatible API, or a local Ollama |
+| **Telegram bot** | One bot for all servers, with an interactive menu: status, problems, per-server details, restart containers, PNG charts (1h / 24h / 7d), silence a server for maintenance, per-person notification choices, daily summary |
+| **Notification channels** | Telegram, **Mattermost** (incoming webhook) and a generic webhook, with a table that decides which kinds go where |
 | **Login notifications** | Logins from a new IP or as root, and logins from outside trusted networks, reach Telegram. Routine logins stay quiet. Telegram buttons: **It was me** (trust the IP) and **Not me** (block the IP) |
 | **Security audit** | Every command of every logged-in user (auditd), SSH/RDP sessions, brute-force detection, new listening ports, unusual traffic |
 | **Docker** | Container health, restarts, OOM kills, crash loops and log errors; start / stop / restart |
 | **System management** | Services, package updates, Linux users and SSH keys, firewall (ufw / firewalld), SMART disk health, cron and power, with re-authentication for risky actions and anti-lockout rules. There is deliberately no web terminal |
-| **Multi-server** | One hub dashboard and any number of agents in your LAN, joined with mutual TLS. Adding a server takes **one command**: the agent is downloaded from the hub itself, with no internet and no file copying |
+| **Multi-server** | One hub dashboard and any number of agents, joined with mutual TLS. Adding a server takes **one command**: the agent is downloaded from the hub itself. In the LAN the hub connects to the agent; for servers **behind NAT or in another network** the agent connects *out* to the hub and opens no port |
 | **Backups** | inotify plus rsync versioned backups of chosen folders, file history and one-click restore |
 | **Offline** | A single bundle contains the Docker engine, the container image, Python wheels and OS packages. Installation **downloads nothing** |
 | **Access control** | Users and roles with fine-grained permissions, TOTP 2FA, a dashboard audit log, and export to JSON / Markdown / CSV |
@@ -84,11 +87,16 @@ Run the same install command again. Settings, users and data are kept. Installat
    curl -fsSk --pinnedpubkey 'sha256//…' 'https://HUB:8443/api/public/agent/install.sh?t=…' | sudo bash
    ```
 
+Choose the mode in the dialog:
+- **Same network (LAN):** the hub connects to the agent on port 8444, opened only for the hub's IP.
+- **Anywhere (Internet / NAT):** the agent connects *out* to the hub and keeps one encrypted connection; nothing listens on the agent's network. The hub needs an address the server can reach (public IP, domain or VPN). The same agent can also be installed from GitHub: `get.sh … --join URL --token T --fp F --outbound`.
+
 How it works:
 - The agent software, and the hub's container image if Docker is present, are downloaded **from the hub**. `--pinnedpubkey` makes curl accept only the hub's exact key.
 - The token works once and expires after 1 hour.
 - The agent then accepts connections only from the hub: mutual TLS with certificates from the hub's private CA, plus a per-agent secret.
-- Pick a server in the top bar to see its pages. The Inbox always shows all servers.
+- Pick a server in the tabs on top to see its pages; **All servers** shows the whole fleet. Problems and the bell cover all servers.
+- **Updating agents:** the Servers list marks agents on an older version, and **Update** gives a one-line command that updates the agent and keeps it joined.
 
 ## First steps after installing
 
@@ -96,8 +104,11 @@ How it works:
 2. **Settings → AI assistant**: pick a provider (Anthropic, OpenAI-compatible or Ollama) and a model.
    - *approve* mode (the default): every fix waits for your OK.
    - *auto* mode: only the low-risk actions you tick run automatically.
-3. **Settings → Alerts & Telegram**: create a bot with @BotFather, paste its token, send `/id` to the bot and paste the chat id.
-4. **Settings → Login notifications**: add your office or VPN networks as trusted, and optionally set quiet hours (for example `23-7`).
+3. **Settings → Notifications**:
+   - Telegram: create a bot with @BotFather, paste its token, send `/id` to the bot and paste the chat id. Send `/start` for the menu.
+   - Mattermost (optional): Integrations → Incoming Webhooks → paste the URL.
+   - The table **Channels per kind** decides what goes where (the Problems list always gets everything); the daily summary hour is set here too.
+   - Login notifications: add your office or VPN networks as trusted, and optionally set quiet hours (for example `23-7`).
 
 ## Security model
 
@@ -127,7 +138,7 @@ sudo bash /opt/didban/uninstall.sh [--purge]
 ```bash
 python -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt "anthropic>=1.1"
-python tests/t_sys.py && python tests/t_fix.py && python tests/t_nodes.py
+for t in tests/t_*.py; do python "$t" || break; done
 ```
 
 Tests run on Linux and Windows. No real host command is executed: the System tests use a fake host. The multi-node test starts a real hub and a real agent on localhost. See [tests/README.md](tests/README.md).

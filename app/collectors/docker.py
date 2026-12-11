@@ -18,6 +18,16 @@ from concurrent.futures import ThreadPoolExecutor
 
 from ..core import Worker
 
+# Lines that contain an error word but are not problems: log levels below ERROR, and messages that say so themselves
+# ("this warning is normal", "fitting without it", "retrying", …). Always applied, on top of Settings → Docker.
+BENIGN = re.compile(
+    r"level=(info|debug|trace|warn|warning|notice)\b|\b(INFO|DEBUG|TRACE|WARN|WARNING|NOTICE)\b[\]:| ]"
+    r"|\[(info|debug|warn|warning|notice)\]|\bwarning:|\bis normal\b|\bexpected\b|\bharmless\b|\bcan be ignored\b"
+    r"|fitting without it|will retry|retrying in|\b0 (errors?|failures?|failed)\b|\bno errors?\b|errors?=0\b|failed=0\b",
+    re.I)
+BURST_SECONDS = 5           # lines of one container within this window form one event (one problem)
+
+
 SOCK = os.environ.get("DOCKER_SOCK", "/var/run/docker.sock")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
 
@@ -251,6 +261,7 @@ class DockerMonitor(Worker):
         except Exception:
             return
         recent = {}
+        burst = None                                     # (event id, last line ts) of the current burst
         context = collections.deque(maxlen=6)
         minute, count = 0, 0
         buf = b""
@@ -273,8 +284,14 @@ class DockerMonitor(Worker):
                     if not line.strip():
                         continue
                     cfg = core.settings()["docker"]
-                    if re.search(cfg["log_error_pattern"], line, re.I) and not re.search(cfg["log_ignore_pattern"], line):
+                    if re.search(cfg["log_error_pattern"], line, re.I) and not re.search(cfg["log_ignore_pattern"], line) \
+                            and not BENIGN.search(line):
                         now = time.time()
+                        if burst and now - burst[1] < BURST_SECONDS:      # same burst: add the line to that event
+                            core.append_event(burst[0], line)
+                            burst = (burst[0], now)
+                            context.append(line[:500])
+                            continue
                         if int(now // 60) != minute:
                             minute, count = int(now // 60), 0
                         key = re.sub(r"\d+", "#", line)[:160]
@@ -289,6 +306,7 @@ class DockerMonitor(Worker):
                                                  "{}: {}".format(name, clean[:160]),
                                                  "\n".join(list(context) + [line])[-3000:])
                             recent[key] = (rid, now)
+                            burst = (rid, now)
                             if len(recent) > 500:
                                 recent = {k: v for k, v in recent.items() if now - v[1] < 120}
                             if sev == "critical":

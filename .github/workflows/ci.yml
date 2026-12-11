@@ -25,5 +25,13 @@ jobs:
         run: python tests/t_inbox.py
       - name: AI limits (cancel, time limit, own traffic)
         run: python tests/t_ai_limits.py
+      - name: AI verdict + verified evidence
+        run: python tests/t_verdict.py
+      - name: Notification routing (Mattermost, webhook, Telegram)
+        run: python tests/t_notify.py
+      - name: Telegram bot (menu, buttons, charts, preferences)
+        run: python tests/t_telegram.py
       - name: Multi-node (real hub + agent)
         run: python tests/t_nodes.py
+      - name: Outbound agent (behind NAT, connects to the hub)
+        run: python tests/t_outbound.py

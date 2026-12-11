@@ -167,7 +167,7 @@ class NetworkMonitor(Worker):
                 baseline_listen = cur
             else:
                 for k, name in cur.items():
-                    if k not in baseline_listen:
+                    if k not in baseline_listen and listen.get(k) != me:      # Didban's own ports are expected
                         core.add_net_event("new_listen", "warning",
                                            "New listening port {}/{} opened by {}".format(k[0], k[1], name),
                                            "in", ":{}".format(k[0]), None, name)

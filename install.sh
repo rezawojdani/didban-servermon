@@ -10,16 +10,18 @@
 #        → app → HTTPS → auditd → start → port check
 #
 # Add this server to another Didban dashboard (multi-node "agent", no own dashboard):
-#   sudo bash install.sh --join https://HUB:PORT --token TOKEN --fp FINGERPRINT
+#   sudo bash install.sh --join https://HUB:PORT --token TOKEN --fp FINGERPRINT [--outbound]
+#   --outbound: this server connects OUT to the hub (behind NAT / another network); no port is opened here
 #   (copy the exact command from the hub: Servers → Add server)
 set -euo pipefail
 
-JOIN_URL=""; JOIN_TOKEN=""; JOIN_FP=""
+JOIN_URL=""; JOIN_TOKEN=""; JOIN_FP=""; OUTBOUND=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --join) JOIN_URL=${2:-}; shift 2;;
     --token) JOIN_TOKEN=${2:-}; shift 2;;
     --fp) JOIN_FP=${2:-}; shift 2;;
+    --outbound) OUTBOUND=1; shift;;
     -h|--help) sed -n '2,16p' "$0"; exit 0;;
     *) echo "unknown option: $1"; exit 1;;
   esac
@@ -351,12 +353,12 @@ PY
 }
 if [ "$AGENT" = 1 ] && [ -n "$JOIN_URL" ]; then
   # agent: no admin account; the app joins the hub on first start (token + pinned hub certificate)
-  "${PYCMD[@]}" - "$CONF/config.json" "$PORT" "$DATA/didban.db" "$JOIN_URL" "$JOIN_TOKEN" "$JOIN_FP" <<'PY'
+  "${PYCMD[@]}" - "$CONF/config.json" "$PORT" "$DATA/didban.db" "$JOIN_URL" "$JOIN_TOKEN" "$JOIN_FP" "$OUTBOUND" <<'PY'
 import json, os, sys
-p, port, db, hub, tok, fp = sys.argv[1:7]
+p, port, db, hub, tok, fp, outbound = sys.argv[1:8]
 d = json.load(open(p)) if os.path.exists(p) else {}
 d.update(mode="agent", host="0.0.0.0", port=int(port), db_path=d.get("db_path") or db,
-         join={"hub": hub.rstrip("/"), "token": tok, "fp": fp})
+         join={"hub": hub.rstrip("/"), "token": tok, "fp": fp, "outbound": outbound == "1"})
 json.dump(d, open(p, "w"), indent=2)
 PY
   chmod 600 "$CONF/config.json"
@@ -460,7 +462,11 @@ if [ "$AGENT" = 1 ]; then
   HUB_HOST=$(grep -oP '"hub":\s*"https://\K[^/:"]+' "$CONF/config.json" || true)
   HUB_IP=$(getent ahostsv4 "$HUB_HOST" 2>/dev/null | awk 'NR==1{print $1}' || true)
   [ -n "$OLD_PORT" ] && [ "$OLD_PORT" != "$PORT" ] && close_firewall "$OLD_PORT"
-  open_firewall_from "$PORT" "${HUB_IP:-}"       # agent port: only the hub's IP (if a firewall is active)
+  if grep -q '"outbound": *true' "$CONF/config.json"; then
+    echo "outbound agent: connects to the hub itself — no port opened on this server"
+  else
+    open_firewall_from "$PORT" "${HUB_IP:-}"     # agent port: only the hub's IP (if a firewall is active)
+  fi
 else
   open_firewall "$PORT"
   [ -n "$OLD_PORT" ] && [ "$OLD_PORT" != "$PORT" ] && close_firewall "$OLD_PORT"

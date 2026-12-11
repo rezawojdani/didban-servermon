@@ -11,10 +11,19 @@ class Maintenance(Worker):
     name = "retention"
 
     def loop(self):
+        from ..notify import Digest
+        digest = Digest(self.core)
         time.sleep(30)
+        last_purge = 0
         while True:
-            self.purge()
-            time.sleep(3600)
+            if time.time() - last_purge >= 3600:
+                self.purge()
+                last_purge = time.time()
+            try:
+                digest.tick()                                 # daily summary (Settings → Notifications)
+            except Exception as e:
+                self.status["warning"] = "daily summary: {}".format(e)
+            time.sleep(60)
 
     def purge(self):
         db = self.core.db

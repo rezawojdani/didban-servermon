@@ -33,17 +33,18 @@
     <symbol id="i-dots" viewBox="0 0 24 24"><path d="M5 12h.01M12 12h.01M19 12h.01"/></symbol>
     <symbol id="i-mute" viewBox="0 0 24 24"><path d="M6 9a6 6 0 0 1 9.5-4.9M18 9c0 6 2.5 7.5 2.5 7.5H7M10 20a2 2 0 0 0 4 0M3 3l18 18"/></symbol>
     <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M5.6 5.6l12.8 12.8"/></symbol>
+    <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
     <symbol id="i-wrench" viewBox="0 0 24 24"><path d="M14.5 6.5a4 4 0 0 0 5 5L21 13l-8 8-3-3 8-8M14.5 6.5L13 5a4 4 0 0 0-5 5l-5 5 3 3 5-5a4 4 0 0 0 5-5"/></symbol>
   </defs>
 </svg><aside id="sidebar">
   <div class="brand"><img src="/static/favicon.svg" alt=""><div><b id="appName">Didban ServerMon</b><small id="host"></small></div></div>
   <nav id="nav">
     <a data-group="overview"><svg class="ic"><use href="#i-grid"/></svg><span>Overview</span></a>
-    <a data-group="inbox"><svg class="ic"><use href="#i-inbox"/></svg><span>Inbox</span><span class="badge" id="bInbox"></span></a>
-    <a data-group="servers"><svg class="ic"><use href="#i-servers"/></svg><span>Servers</span><span class="badge soft" id="bNodes"></span></a>
+    <a data-group="problems"><svg class="ic"><use href="#i-alert"/></svg><span>Problems</span><span class="badge" id="bInbox"></span></a>
     <a data-group="docker"><svg class="ic"><use href="#i-box"/></svg><span>Docker</span></a>
     <a data-group="system"><svg class="ic"><use href="#i-tool"/></svg><span>System</span><span class="badge soft" id="bSystem"></span></a>
-    <a data-group="settings"><svg class="ic"><use href="#i-gear"/></svg><span>Settings</span></a>
+    <a data-group="history"><svg class="ic"><use href="#i-clock"/></svg><span>History</span></a>
+    <a data-group="settings"><svg class="ic"><use href="#i-gear"/></svg><span>Settings</span><span class="badge soft" id="bNodes"></span></a>
   </nav>
   <div class="side-foot">
     <button id="accountBtn" class="btn ghost sm"><svg class="ic"><use href="#i-user"/></svg><span id="me"></span></button>
@@ -57,9 +58,9 @@
 <div id="main">
 <header id="topbar">
   <button id="menuBtn" class="icon-btn" aria-label="menu"><svg class="ic"><use href="#i-menu"/></svg></button>
-  <h2 id="pageTitle">Overview</h2>
-  <select id="nodeSel" class="node-sel hidden" title="Server shown on this page"></select>
-  <span class="grow"></span>
+  <h2 id="pageTitle" class="hidden">Overview</h2>
+  <div id="srvTabs" class="srv-tabs"></div>
+  <button id="addSrvBtn" class="icon-btn" title="Add a server" data-perm="admin"><svg class="ic"><use href="#i-plus"/></svg></button>
   <span id="pendingChip" class="chip warn hidden" title="AI fixes waiting for approval"></span>
   <span id="liveDot" class="live-dot" title="live"></span>
   <span id="clock" class="muted"></span>
@@ -68,12 +69,24 @@
     <div id="bellPanel" class="bell-panel hidden">
       <div class="bell-head"><b>Notifications</b><span class="grow"></span><a id="bellAll" class="link">Mark all read</a></div>
       <div id="bellList" class="bell-list"></div>
-      <a class="bell-foot" data-goto="inbox">Open Inbox →</a>
+      <a class="bell-foot" data-goto="inbox">All problems →</a>
     </div>
   </div>
 </header>
 <nav id="subnav" class="subnav hidden"></nav>
 <main>
+<!-- ALL SERVERS: one look at the whole fleet -->
+<section id="tab-fleet" class="tab">
+  <div class="fleet-sum" id="fleetSum"></div>
+  <div class="card attn hidden" id="fleetAttn"><h3>Needs attention</h3><div id="fleetAttnList"></div></div>
+  <div class="fleet-grid" id="fleetGrid"></div>
+</section>
+<!-- a page that needs one server while "All servers" is selected -->
+<section id="tab-pick" class="tab">
+  <div class="empty"><svg class="ic big" style="color:var(--accent)"><use href="#i-servers"/></svg><b id="pickTitle">Choose a server</b>
+    <span class="muted">This page shows one server at a time.</span></div>
+  <div class="fleet-grid compact" id="pickGrid"></div>
+</section>
 <!-- OVERVIEW (movable widgets) -->
 <section id="tab-overview" class="tab">
   <div id="mustTfa" class="banner warn hidden">Your account needs two-factor authentication. Open <a id="tfaLink">Account</a> to set it up.</div>
@@ -149,8 +162,9 @@
       <div class="filters">
         <span class="seg" id="ibState"><button data-v="unread" class="on">Unread</button><button data-v="snoozed">Snoozed</button><button data-v="done">Done</button><button data-v="all">All</button></span>
         <select id="ibSev" class="sm"><option value="">Any severity</option><option value="warning,error,critical">Warning and above</option><option value="error,critical">Error and above</option><option value="critical">Critical</option></select>
-        <select id="ibNode" class="sm hidden"><option value="">All servers</option></select>
+        <select id="ibNode" class="sm hidden" disabled><option value="">All servers</option></select>
         <input id="ibQ" class="sm grow" placeholder="Search…">
+        <button id="ibAsk" class="btn sm" data-perm="admin">✦ Ask the AI</button>
         <button id="ibAckAll" class="btn sm">Mark all read</button>
         <span class="exp" data-export="alerts"></span>
       </div>
@@ -289,6 +303,10 @@
     <h3>Users <span class="grow"></span><button id="addUser" class="btn primary sm">+ Add user</button></h3>
     <div class="scroll"><table id="usersTbl" class="rtable"></table></div>
   </div>
+</section>
+
+<!-- SETTINGS -->
+<section id="tab-audit" class="tab">
   <div class="card">
     <h3>Dashboard audit log <span class="grow"></span><input id="auQ" placeholder="search…" class="sm"><span class="exp" data-export="audit-log"></span></h3>
     <div class="scroll"><table id="auditTbl" class="rtable"></table></div>
@@ -296,7 +314,6 @@
   </div>
 </section>
 
-<!-- SETTINGS -->
 <section id="tab-settings" class="tab">
   <div id="settingsForms"></div>
   <div class="filters sticky-save"><button id="saveSettings" class="btn primary">Save settings</button><button id="runRetention" class="btn">Run cleanup now</button><span id="saveMsg" class="muted"></span></div>

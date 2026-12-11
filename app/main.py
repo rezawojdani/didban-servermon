@@ -73,7 +73,8 @@ app = FastAPI(title="Didban", lifespan=lifespan, docs_url=None, redoc_url=None, 
 
 PUBLIC = {"/login", "/api/auth/login", "/api/public/brand", "/static/login.js", "/static/style.css", "/static/favicon.svg",
           "/api/nodes/enroll",       # enroll + agent installer: authenticated by a one-time join token instead of a session
-          "/api/public/agent/install.sh", "/api/public/agent/bundle.tar.gz", "/api/public/agent/image.tar"}
+          "/api/public/agent/install.sh", "/api/public/agent/bundle.tar.gz", "/api/public/agent/image.tar",
+          "/api/nodes/tunnel/poll", "/api/nodes/tunnel/reply"}        # tunnel: authenticated by the agent's own key
 CSP = ("default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
        "connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'")
 
@@ -99,6 +100,8 @@ async def security(request: Request, call_next):
     path = request.url.path
     if core.agent_mode:
         # agent: TLS already demanded the hub's client certificate; also check the per-agent secret
+        if nodemod.agent_outbound() and ip not in ("127.0.0.1", "::1"):
+            return JSONResponse({"detail": "forbidden"}, status_code=403)
         request.state.user = nodemod.agent_user(request.headers)
         request.state.elevated = bool(request.state.user and request.state.user.get("_elevated"))
         if request.state.user is None or not path.startswith("/api/"):
@@ -240,14 +243,28 @@ async def body(req: Request):
 
 
 # ---------------- pages ----------------
+_PAGES = {}
+
+
+def _page(name):
+    """HTML with ?v=<version> on our scripts/styles, so browsers load the new ones right after an upgrade."""
+    if name not in _PAGES:
+        with open(os.path.join(STATIC, name), encoding="utf-8") as f:
+            html = f.read()
+        for asset in ("style.css", "app.js", "login.js"):
+            html = html.replace("/static/{}\"".format(asset), "/static/{}?v={}\"".format(asset, __version__))
+        _PAGES[name] = html
+    return Response(_PAGES[name], media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
+
+
 @app.get("/login")
 def login_page():
-    return FileResponse(os.path.join(STATIC, "login.html"))
+    return _page("login.html")
 
 
 @app.get("/")
 def index():
-    return FileResponse(os.path.join(STATIC, "index.html"))
+    return _page("index.html")
 
 
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
@@ -1359,13 +1376,28 @@ def nodes_list(req: Request, u=Depends(need("nodes"))):
                                         "open_issues": core.db.scalar("SELECT COUNT(*) FROM issues WHERE status IN ('open','analyzing','analyzed')"),
                                         "unacked_alerts": core.unacked_count(),
                                         "pending_actions": core.db.scalar("SELECT COUNT(*) FROM ai_actions WHERE status='pending'")})}
-    return {"nodes": [local] + core.nodes.public_list(auth.has(u, "admin")), "crypto": nodemod.HAVE_CRYPTO}
+    since = time.time() - 3600                              # this server's last hour, for the overview mini charts
+    rows = core.db.query("SELECT ts, cpu, mem, disk FROM metrics WHERE ts >= ? ORDER BY ts", (since,))
+    step = max(1, len(rows) // 30)
+    local["hist"] = [[round(r["ts"]), r["cpu"], r["mem"], r["disk"], None] for r in rows[::step]][-32:]
+    nodes = [local] + core.nodes.public_list(auth.has(u, "admin"))
+    # problems per server = unread Inbox entries (warning and above) — the hub's Inbox holds every server's
+    counts = {r["n"]: r["c"] for r in core.db.query(
+        "SELECT COALESCE(node_id,0) n, COUNT(*) c FROM alerts WHERE acked=0 AND (snooze_until IS NULL OR snooze_until < ?) "
+        "AND severity IN ('warning','error','critical') GROUP BY 1", (time.time(),))}
+    worst = {r["n"]: r["s"] for r in core.db.query(
+        "SELECT COALESCE(node_id,0) n, MAX(CASE severity WHEN 'critical' THEN 3 WHEN 'error' THEN 2 ELSE 1 END) s FROM alerts "
+        "WHERE acked=0 AND severity IN ('warning','error','critical') GROUP BY 1")}
+    for n in nodes:
+        n["problems"] = counts.get(n["id"], 0)
+        n["worst"] = worst.get(n["id"], 0)
+    return {"nodes": nodes, "crypto": nodemod.HAVE_CRYPTO}
 
 
 @app.post("/api/nodes/token")
 async def nodes_token(req: Request, u=Depends(need("admin"))):
     b = await body(req)
-    t = _nodes_or_400(core.nodes.create_token, b.get("name"), u["username"])
+    t = _nodes_or_400(core.nodes.create_token, b.get("name"), u["username"], "outbound" if b.get("mode") == "outbound" else "direct")
     audit(req, "node_token", str(b.get("name"))[:60])
     return t
 
@@ -1393,14 +1425,15 @@ async def _join_token(req):
 @app.get("/api/public/agent/install.sh")
 async def agent_install_script(req: Request):
     """curl -fsSk --pinnedpubkey … 'https://HUB/api/public/agent/install.sh?t=TOKEN' | sudo bash"""
-    await _join_token(req)
+    tok = await _join_token(req)
     try:
         fp = core.nodes.web_fingerprint()
         pin = nodemod.spki_pin(core.cfg.get("tls_cert"))
     except nodemod.NodeError as e:
         raise HTTPException(400, str(e))
     hub = "https://" + req.headers.get("host", "")
-    script = core.nodes.agent_script(req.query_params["t"], hub, fp, pin, await run_in_threadpool(_hub_image_available))
+    script = core.nodes.agent_script(req.query_params["t"], hub, fp, pin, await run_in_threadpool(_hub_image_available),
+                                     outbound=(tok or {}).get("mode") == "outbound")
     core.add_event(time.time(), "didban", "Security", "info", "Join installer downloaded by {}".format(client_ip(req)))
     return Response(script, media_type="text/x-shellscript")
 
@@ -1440,6 +1473,32 @@ async def agent_image(req: Request):
         finally:
             conn.close()
     return StreamingResponse(chunks(), media_type="application/x-tar")
+
+
+# ----- outbound agents (behind NAT / other networks): they connect here and pick up the hub's requests -----
+async def _tunnel_node(req):
+    try:
+        return await run_in_threadpool(core.nodes.tunnel_auth, req.headers.get("x-sm-node"), req.headers.get("x-sm-agent-token"),
+                                       client_ip(req))
+    except nodemod.NodeError as e:
+        raise HTTPException(403, str(e))
+    except AttributeError:
+        raise HTTPException(404, "not a hub")
+
+
+@app.post("/api/nodes/tunnel/poll")
+async def tunnel_poll(req: Request):
+    node = await _tunnel_node(req)
+    jobs = await run_in_threadpool(core.nodes.tunnel_poll, node)
+    return {"jobs": jobs}
+
+
+@app.post("/api/nodes/tunnel/reply")
+async def tunnel_reply(req: Request):
+    node = await _tunnel_node(req)
+    b = await body(req)
+    await run_in_threadpool(core.nodes.tunnel_reply, node, b.get("replies"))
+    return {"ok": True}
 
 
 @app.post("/api/nodes/enroll")
@@ -1488,6 +1547,12 @@ def main():
     if core.agent_mode:
         log.info("agent mode: joining / connecting to the hub")
         kw = nodemod.agent_wait_enrolled(core)          # mutual TLS: only the hub's client certificate is accepted
+        if nodemod.agent_outbound():
+            # outbound: listen on this machine only; the tunnel brings the hub's requests in (no open port)
+            nodemod.TunnelClient(cfg["port"]).start()
+            uvicorn.run(app, host="127.0.0.1", port=int(cfg["port"]), log_level="warning", access_log=False,
+                        server_header=False, proxy_headers=False)
+            return
         uvicorn.run(app, host=cfg["host"], port=int(cfg["port"]), log_level="warning", access_log=False,
                     server_header=False, proxy_headers=False, **kw)
         return

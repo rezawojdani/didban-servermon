@@ -14,6 +14,7 @@ import traceback
 import urllib.request
 
 from .db import DB
+from .notify import DEFAULT_ROUTING as _ROUTING
 
 log = logging.getLogger("didban")
 
@@ -116,6 +117,17 @@ DEFAULT_SETTINGS = {
         "telegram_chat_id": "",
         "telegram_proxy": "",
     },
+    "mattermost": {
+        "enabled": False,
+        "webhook_url": "",                # Mattermost → Integrations → Incoming Webhooks
+        "channel": "",                    # optional: override the webhook's channel
+        "username": "",
+        "proxy": "",
+    },
+    "notifications": {
+        "daily_hour": 8,                  # daily summary at this local hour (-1 = off)
+    },
+    "routing": copy.deepcopy(_ROUTING),   # category -> {telegram, mattermost, webhook} (app/notify.py)
     "logins": {
         "enabled": True,                  # SSH/RDP/console logins appear in the Inbox
         "telegram": "new",                # off | new (new IP / root / outside trusted networks) | all
@@ -147,7 +159,7 @@ DEFAULT_SETTINGS = {
         "effort": "medium",
         "refusal_fallback": True,
         "language": "en",
-        "auto_analyze": True,
+        "auto_analyze": False,           # analyze only when asked (saves tokens; turn on in Settings → AI)
         "auto_analyze_min_severity": "error",
         "max_runs_per_hour": 6,
         "max_diagnostics": 8,
@@ -160,7 +172,7 @@ DEFAULT_SETTINGS = {
     },
 }
 
-SECRET_FIELDS = [("ai", "api_key"), ("alerts", "telegram_token"), ("alerts", "webhook_url")]
+SECRET_FIELDS = [("ai", "api_key"), ("alerts", "telegram_token"), ("alerts", "webhook_url"), ("mattermost", "webhook_url")]
 MASK = "••••••"
 
 SEVERITY = {"info": 0, "warning": 1, "error": 2, "critical": 3}
@@ -329,6 +341,14 @@ class Core:
             self._upsert_issue(fp, ts, source, category, severity, title, message)
         return rid
 
+    def append_event(self, rid, line):
+        """Another line of the same burst: keep it with the event (and its issue sample), no new event / issue."""
+        self.db.execute("UPDATE events SET message=substr(COALESCE(message,'') || char(10) || ?, -4000) WHERE id=?", (line[:500], rid))
+        fp = self.db.scalar("SELECT fingerprint FROM events WHERE id=?", (rid,))
+        if fp:
+            self.db.execute("UPDATE issues SET sample=substr(COALESCE(sample,'') || char(10) || ?, -3000) WHERE fingerprint=?",
+                            (line[:500], fp))
+
     def bump_event(self, rid):
         """Same event repeated: increase counters instead of inserting a new row."""
         self.db.execute("UPDATE events SET count=count+1 WHERE id=?", (rid,))
@@ -431,8 +451,9 @@ class Core:
                                 (now, message[:2000], prev[0]["id"]))
                 return prev[0]["id"]
             muted = (self.db.kv_get("muted", {}) or {}).get(fp, 0) > now
-            if notify is None:
-                notify = SEVERITY.get(severity, 0) >= SEVERITY.get(cfg["min_severity"], 1)
+            if notify is None:                               # by the routing table (Settings → Notifications)
+                from . import notify as _nt
+                notify = _nt.wants(self._settings, _nt.category(kind, severity, meta))
             if self.agent_mode:                              # the hub relays this entry and repeats the decision
                 meta = dict(meta or {}, _notify=bool(notify), _buttons=buttons)
             aid = self.db.insert("alerts", {
@@ -442,8 +463,10 @@ class Core:
                 "acked": 1 if muted else 0, "acked_by": "muted" if muted else None, "acked_ts": now if muted else None})
         if muted:
             return aid
+        if notify and (self.db.kv_get("silenced", {}) or {}).get(str(node_id or 0), 0) > now:
+            notify = False                                    # server silenced (maintenance): Inbox only
         if notify:
-            threading.Thread(target=self._notify, args=(severity, source, title or message, message, buttons, aid),
+            threading.Thread(target=self._notify, args=(severity, source, title or message, message, buttons, aid, kind, meta),
                              daemon=True).start()
         return aid
 
@@ -492,9 +515,9 @@ class Core:
         trusted = ip_in(ip, cfg["trusted_networks"]) if ip else True
         root = user == "root"
         important = not trusted and (new_ip or root)
-        mode = cfg["telegram"]
-        notify = mode == "all" or (mode == "new" and important)
-        if trusted or (in_hours(cfg["quiet_hours"]) and not important):
+        # where it goes: Settings → Notifications (login_new / login_routine); "off" here or a quiet case: Inbox only
+        notify = None
+        if cfg["telegram"] == "off" or trusted or (in_hours(cfg["quiet_hours"]) and not important):
             notify = False
         where = ip or "local console"
         title = "{} login: {} from {}{}".format(method.upper(), user, where, " · new IP" if new_ip else "")
@@ -514,26 +537,11 @@ class Core:
             nets.append(net)
         self.update_settings({"logins": {"trusted_networks": nets}})
 
-    def _notify(self, severity, source, message, detail=None, buttons=None, alert_id=None):
-        if self.agent_mode:                                # the hub picks this alert up and notifies (Telegram/webhook)
+    def _notify(self, severity, source, message, detail=None, buttons=None, alert_id=None, kind=None, meta=None):
+        if self.agent_mode:                                # the hub picks this alert up and notifies
             return
-        cfg = self._settings["alerts"]
-        text = "[{}] {} · {} | {}: {}".format(severity.upper(), self.app_name, self.hostname, source, message)
-        if cfg["webhook_url"]:
-            try:
-                body = json.dumps({
-                    "text": text, "content": text, "severity": severity, "source": source,
-                    "message": message, "host": self.hostname, "ts": time.time(),
-                }).encode()
-                req = urllib.request.Request(cfg["webhook_url"], data=body, headers={"Content-Type": "application/json"})
-                urllib.request.urlopen(req, timeout=10).read()
-            except Exception as e:
-                log.warning("webhook failed: %s", e)
-        if self.notifier:
-            try:
-                self.notifier(severity, source, message, detail=detail, buttons=buttons, alert_id=alert_id)
-            except Exception as e:
-                log.warning("telegram failed: %s", e)
+        from . import notify
+        notify.send(self, severity, source, message, detail=detail, buttons=buttons, alert_id=alert_id, kind=kind, meta=meta)
 
 
 class Worker(threading.Thread):

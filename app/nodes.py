@@ -24,6 +24,7 @@ import http.client
 import json
 import logging
 import os
+import queue
 import re
 import secrets
 import socket
@@ -153,6 +154,15 @@ class Hub(Worker):
         self._fail_ip = {}
         self._lock = threading.Lock()
         self._bundle_lock = threading.Lock()
+        cols = [r[1] for r in core.db.conn.execute("PRAGMA table_info(nodes)").fetchall()]
+        for col, typ in (("mode", "TEXT DEFAULT 'direct'"), ("agent_token", "TEXT")):
+            if col not in cols:
+                core.db.execute("ALTER TABLE nodes ADD COLUMN {} {}".format(col, typ))
+        for col in (("mode", "TEXT"),):
+            tcols = [r[1] for r in core.db.conn.execute("PRAGMA table_info(node_tokens)").fetchall()]
+            if col[0] not in tcols:
+                core.db.execute("ALTER TABLE node_tokens ADD COLUMN {} {}".format(*col))
+        self.tunnels = {}                    # node id -> {"q": Queue of jobs, "wait": {job id: [Event, reply]}, "seen": ts}
 
     # ----- PKI -----
     def ensure_ca(self):
@@ -198,7 +208,7 @@ class Hub(Worker):
         return pem_cert_fp(crt)
 
     # ----- tokens / enrollment -----
-    def create_token(self, name, by):
+    def create_token(self, name, by, mode="direct"):
         self.ensure_ca()
         fp = self.web_fingerprint()
         name = re.sub(r"[^\w .@-]", "", (name or "").strip())[:60]
@@ -206,8 +216,10 @@ class Hub(Worker):
         now = time.time()
         self.core.db.execute("DELETE FROM node_tokens WHERE expires_ts < ?", (now - 86400,))
         self.core.db.insert("node_tokens", {"token_hash": sha256_hex(token.encode()), "name": name, "created_ts": now,
-                                            "expires_ts": now + TOKEN_TTL, "created_by": by})
-        return {"token": token, "fp": fp, "pin": spki_pin(self.core.cfg.get("tls_cert")), "expires_ts": now + TOKEN_TTL}
+                                            "expires_ts": now + TOKEN_TTL, "created_by": by,
+                                            "mode": "outbound" if mode == "outbound" else "direct"})
+        return {"token": token, "fp": fp, "pin": spki_pin(self.core.cfg.get("tls_cert")), "expires_ts": now + TOKEN_TTL,
+                "mode": "outbound" if mode == "outbound" else "direct"}
 
     def check_token(self, token, ip):
         """A join token is valid (not used, not expired) — for the installer downloads; does not use it up."""
@@ -247,11 +259,12 @@ class Hub(Worker):
                 fh.write(stamp)
         return path, has_off
 
-    def agent_script(self, token, hub_url, fp, pin, image):
+    def agent_script(self, token, hub_url, fp, pin, image, outbound=False):
         """The script behind the one-line join command. Every download is pinned to this hub's HTTPS key."""
         q = lambda v: "'" + str(v).replace("'", "") + "'"
         return AGENT_SCRIPT.replace("@HUB@", q(hub_url)).replace("@TOKEN@", q(token)).replace("@FP@", q(fp)) \
-            .replace("@PIN@", q(pin)).replace("@IMAGE@", "1" if image else "0").replace("@VERSION@", __version__)
+            .replace("@PIN@", q(pin)).replace("@IMAGE@", "1" if image else "0").replace("@VERSION@", __version__) \
+            .replace("@OUTBOUND@", "1" if outbound else "0")
 
     def enroll(self, data, ip):
         f = self._fail_ip.get(ip)
@@ -277,9 +290,13 @@ class Hub(Worker):
         if cur.rowcount != 1:
             raise NodeError("token already used")
         secret = secrets.token_urlsafe(32)
+        outbound = bool(data.get("outbound")) or t.get("mode") == "outbound"
+        agent_token = secrets.token_urlsafe(32) if outbound else None
         nid = self.core.db.insert("nodes", {"name": t["name"] or hostname, "address": ip, "port": port, "cert_fp": "-",
                                             "secret": secret, "created_ts": time.time(), "created_by": t["created_by"],
-                                            "hostname": hostname, "version": str(data.get("version") or "")[:20]})
+                                            "hostname": hostname, "version": str(data.get("version") or "")[:20],
+                                            "mode": "outbound" if outbound else "direct",
+                                            "agent_token": sha256_hex(agent_token.encode()) if outbound else None})
         try:
             cert, ca, fp = self.sign_agent(str(data.get("csr") or ""), nid)
         except Exception as e:
@@ -290,7 +307,67 @@ class Hub(Worker):
         self.core.add_event(time.time(), "didban", "Security", "info",
                             "Server '{}' ({}:{}) joined this hub".format(t["name"] or hostname, ip, port))
         self.core.audit_ui(t["created_by"] or "-", ip, "node_join", "{} {}:{}".format(hostname, ip, port))
-        return {"node_id": nid, "cert": cert, "ca": ca, "hub_secret": secret, "hub": self.core.hostname}
+        return {"node_id": nid, "cert": cert, "ca": ca, "hub_secret": secret, "hub": self.core.hostname,
+                "mode": "outbound" if outbound else "direct", "agent_token": agent_token}
+
+    # ----- outbound agents: they connect to us and pick up requests (servers behind NAT / in another network) -----
+    def _tunnel(self, nid):
+        with self._lock:
+            return self.tunnels.setdefault(int(nid), {"q": queue.Queue(), "wait": {}, "seen": 0})
+
+    def tunnel_auth(self, nid, token, ip):
+        try:
+            node = self.get(int(nid))
+        except (TypeError, ValueError):
+            node = None
+        if not node or node.get("mode") != "outbound" or not node.get("agent_token") or \
+                not hmac.compare_digest(sha256_hex(str(token or "").encode()), node["agent_token"]):
+            f = self._fail_ip.get(ip)
+            self._fail_ip[ip] = ((f[0] + 1) if f else 1, time.time())
+            raise NodeError("unknown server or wrong key")
+        return node
+
+    def tunnel_poll(self, node, wait=25):
+        """Called by an outbound agent (long poll): returns the requests waiting for it."""
+        t = self._tunnel(node["id"])
+        t["seen"] = time.time()
+        jobs = []
+        try:
+            jobs.append(t["q"].get(timeout=wait))
+            while len(jobs) < 16:
+                jobs.append(t["q"].get_nowait())
+        except queue.Empty:
+            pass
+        t["seen"] = time.time()
+        return jobs
+
+    def tunnel_reply(self, node, replies):
+        t = self._tunnel(node["id"])
+        t["seen"] = time.time()
+        for r in replies or []:
+            w = t["wait"].get(str(r.get("id")))
+            if w:
+                w[1] = r
+                w[0].set()
+
+    def _tunnel_request(self, node, method, path, body, headers, timeout):
+        t = self._tunnel(node["id"])
+        if time.time() - t["seen"] > 45:
+            raise NodeError("the server has not connected to this hub for {}".format(
+                "a while" if not t["seen"] else "{}s".format(int(time.time() - t["seen"]))))
+        jid = secrets.token_hex(8)
+        ev = threading.Event()
+        t["wait"][jid] = [ev, None]
+        t["q"].put({"id": jid, "method": method, "path": path, "headers": headers,
+                    "body": base64.b64encode(body or b"").decode()})
+        try:
+            if not ev.wait(timeout):
+                raise NodeError("no answer from the server through its connection (timeout)")
+            r = t["wait"][jid][1]
+        finally:
+            t["wait"].pop(jid, None)
+        return int(r.get("status") or 502), {k.lower(): v for k, v in (r.get("headers") or {}).items()}, \
+            base64.b64decode(r.get("body") or ""), None
 
     # ----- registry -----
     def list(self):
@@ -349,6 +426,14 @@ class Hub(Worker):
 
     def request(self, node, method, path, body=None, user=None, timeout=30, extra_headers=None):
         """Forward one HTTP request to an agent. Returns (status, headers dict, body bytes, hub_local_ip)."""
+        if node.get("mode") == "outbound":
+            headers = {"X-SM-Hub-Key": node["secret"], "X-Requested-With": "didban",
+                       "X-SM-User": base64.b64encode(json.dumps(user or {}).encode()).decode(),
+                       "Content-Type": "application/json", "User-Agent": "didban-hub/" + __version__}
+            headers.update(extra_headers or {})
+            if isinstance(body, str):
+                body = body.encode()
+            return self._tunnel_request(node, method, path, body, headers, timeout)
         conn = http.client.HTTPSConnection(node["address"], int(node["port"]), context=self._ctx(), timeout=timeout)
         try:
             try:
@@ -414,6 +499,11 @@ class Hub(Worker):
             return
         was_down = st.get("down_alerted")
         st.update(online=True, error=None, checked=time.time(), down_since=None, down_alerted=False, live=summarize(live))
+        hist = st.setdefault("hist", [])                    # ~1 hour of samples for the overview mini charts
+        if not hist or time.time() - hist[-1][0] >= 110:
+            sv = st["live"]
+            hist.append([round(time.time()), sv.get("cpu"), sv.get("mem"), sv.get("disk"), sv.get("gpu")])
+            del hist[:-32]
         if was_down:
             self.core.alert("info", "nodes", "Server '{}' is reachable again".format(n["name"]), key="node-up:{}".format(n["id"]))
         m = (live or {}).get("metrics") or {}
@@ -454,7 +544,8 @@ class Hub(Worker):
         """AI fixes waiting for approval on an agent -> Telegram buttons on the hub's bot."""
         rows = (self.json(n, "GET", "/api/ai/actions?status=pending&limit=20")[0] or {}).get("rows") or []
         top = max([r["id"] for r in rows] + [n["last_action_id"], 0])
-        if n["last_action_id"] >= 0 and self.core.telegram:
+        from . import notify
+        if n["last_action_id"] >= 0 and self.core.telegram and notify.wants(self.core.settings(), "ai", "telegram"):
             for a in sorted(rows, key=lambda r: r["id"]):
                 if a["id"] > n["last_action_id"]:
                     self.core.telegram.node_action(n, a)
@@ -484,7 +575,8 @@ class Hub(Worker):
         for n in self.list():
             st = self.state.get(n["id"], {})
             row = {"id": n["id"], "name": n["name"], "hostname": n["hostname"], "version": n["version"],
-                   "online": st.get("online"), "error": st.get("error"), "last_seen": n["last_seen"], "live": st.get("live")}
+                   "online": st.get("online"), "error": st.get("error"), "last_seen": n["last_seen"], "live": st.get("live"),
+                   "hist": st.get("hist") or [], "down_since": st.get("down_since"), "mode": n.get("mode") or "direct"}
             if admin:
                 row.update(address=n["address"], port=n["port"], created_ts=n["created_ts"], created_by=n["created_by"],
                            fingerprint=n["cert_fp"])
@@ -506,14 +598,16 @@ def summarize(live):
     return {"hostname": m.get("hostname"), "os": m.get("os"), "cpu": (m.get("cpu") or {}).get("percent"),
             "load": (m.get("cpu") or {}).get("load"), "mem": (m.get("mem") or {}).get("percent"), "disk": root.get("percent"),
             "temp": m.get("temp_max"), "uptime": m.get("uptime"), "cores": m.get("cores"),
-            "gpus": len(g.get("gpus") or []), "docker": dk, "open_issues": live.get("open_issues"),
+            "gpus": len(g.get("gpus") or []), "gpu": max([x.get("util") or 0 for x in g.get("gpus") or []] or [None]) if g.get("gpus") else None,
+            "docker": dk, "open_issues": live.get("open_issues"),
             "unacked_alerts": live.get("unacked_alerts"), "pending_actions": live.get("pending_actions")}
 
 
 # ---------------------------------------------------------------- agent side
 def agent_files():
     return {k: os.path.join(AGENT_PKI, v) for k, v in
-            {"key": "agent.key", "crt": "agent.crt", "ca": "ca.crt", "secret": "hub_key.sha256", "info": "node.json"}.items()}
+            {"key": "agent.key", "crt": "agent.crt", "ca": "ca.crt", "secret": "hub_key.sha256", "info": "node.json",
+             "tunnel": "tunnel.key"}.items()}
 
 
 def agent_enrolled():
@@ -528,7 +622,7 @@ AGENT_SCRIPT = r"""#!/usr/bin/env bash
 # Generated by the hub for one server; the token works once and expires after 1 hour.
 # Every download below is pinned to the hub's HTTPS key (curl --pinnedpubkey): nothing can be swapped in between.
 set -euo pipefail
-HUB=@HUB@; TOKEN=@TOKEN@; FP=@FP@; PIN=@PIN@; IMAGE=@IMAGE@
+HUB=@HUB@; TOKEN=@TOKEN@; FP=@FP@; PIN=@PIN@; IMAGE=@IMAGE@; OUTBOUND=@OUTBOUND@
 [ "$(id -u)" -eq 0 ] || { echo "Run as root:  curl ... | sudo bash"; exit 1; }
 command -v curl >/dev/null || { echo "curl is required (apt-get install curl / dnf install curl)"; exit 1; }
 command -v tar >/dev/null || { echo "tar is required"; exit 1; }
@@ -542,7 +636,13 @@ if [ "${SM_MODE:-docker}" = docker ] && [ "$IMAGE" = 1 ] && command -v docker >/
   if get /api/public/agent/image.tar "$W/image.tar"; then export SM_IMAGE_TAR="$W/image.tar"; fi
 fi
 cd "$W/didban"
-SM_YES=1 bash install.sh --join "$HUB" --token "$TOKEN" --fp "$FP"
+if [ -f /etc/default/didban ] && grep -qs '"mode": *"agent"' "$(grep -oP '^DIDBAN_CONF=\K.*' /etc/default/didban)"; then
+  echo -e "\033[1;36m==> This server is already an agent: updating it (it stays connected)\033[0m"
+  SM_YES=1 bash install.sh
+else
+  EXTRA=(); [ "$OUTBOUND" = 1 ] && EXTRA=(--outbound)
+  SM_YES=1 bash install.sh --join "$HUB" --token "$TOKEN" --fp "$FP" "${EXTRA[@]}"
+fi
 """
 
 
@@ -572,7 +672,7 @@ def source_root():
     raise NodeError("the installer files are not on this hub — update the hub first (run install.sh 2.2+ on it)")
 
 
-def _pinned_https(url, fp, method, path, payload, timeout=20):
+def _pinned_https(url, fp, method, path, payload, timeout=20, headers=None):
     """HTTPS request that only proceeds if the server certificate's SHA-256 equals `fp` (hub pinning)."""
     u = urlsplit(url if "://" in url else "https://" + url)
     if u.scheme != "https":
@@ -587,9 +687,9 @@ def _pinned_https(url, fp, method, path, payload, timeout=20):
         if not hmac.compare_digest(got, norm_fp(fp)):
             raise NodeError("hub certificate fingerprint mismatch (expected {}…, got {}…) — wrong URL, a new hub certificate, "
                             "or someone in between. Copy a fresh join command from the hub.".format(norm_fp(fp)[:16], got[:16]))
-        conn.request(method, path, body=json.dumps(payload).encode(),
-                     headers={"Content-Type": "application/json", "X-Requested-With": "didban",
-                              "User-Agent": "didban-agent/" + __version__})
+        h = {"Content-Type": "application/json", "X-Requested-With": "didban", "User-Agent": "didban-agent/" + __version__}
+        h.update(headers or {})
+        conn.request(method, path, body=json.dumps(payload).encode(), headers=h)
         r = conn.getresponse()
         data = json.loads(r.read() or b"{}")
         if r.status >= 400:
@@ -610,14 +710,16 @@ def agent_enroll(core):
            .subject_name(x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, core.hostname[:60] or "agent")]))
            .sign(key, hashes.SHA256()))
     res = _pinned_https(j["hub"], j["fp"], "POST", "/api/nodes/enroll", {
-        "token": j["token"], "csr": csr.public_bytes(serialization.Encoding.PEM).decode(),
+        "token": j["token"], "csr": csr.public_bytes(serialization.Encoding.PEM).decode(), "outbound": bool(j.get("outbound")),
         "hostname": core.hostname, "port": int(core.cfg.get("port") or DEFAULT_AGENT_PORT), "version": __version__})
     _write(f["key"], _key_pem(key))
     _write(f["crt"], res["cert"].encode(), 0o644)
     _write(f["ca"], res["ca"].encode(), 0o644)
     _write(f["secret"], sha256_hex(res["hub_secret"].encode()).encode())
-    _write(f["info"], json.dumps({"node_id": res["node_id"], "hub": j["hub"], "hub_name": res.get("hub"),
-                                  "enrolled_ts": time.time()}).encode())
+    _write(f["info"], json.dumps({"node_id": res["node_id"], "hub": j["hub"], "hub_name": res.get("hub"), "fp": j["fp"],
+                                  "mode": res.get("mode") or "direct", "enrolled_ts": time.time()}).encode())
+    if res.get("agent_token"):
+        _write(f["tunnel"], res["agent_token"].encode())
     _forget_join_token()
     log.info("enrolled with hub %s as node #%s", j["hub"], res["node_id"])
     return res
@@ -636,6 +738,75 @@ def _forget_join_token():
             os.replace(tmp, CONFIG_PATH)
     except (OSError, ValueError) as e:
         log.warning("could not remove join token from config: %s", e)
+
+
+def agent_info():
+    try:
+        with open(agent_files()["info"]) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def agent_outbound():
+    return agent_info().get("mode") == "outbound" and os.path.exists(agent_files()["tunnel"])
+
+
+class TunnelClient(threading.Thread):
+    """Outbound agent: keeps polling the hub (pinned HTTPS + per-agent key) and runs the hub's requests against
+    this agent's own API on 127.0.0.1. Nothing listens on the network, no port is opened on this server."""
+
+    def __init__(self, local_port):
+        super().__init__(daemon=True, name="tunnel")
+        self.local_port = int(local_port)
+        info = agent_info()
+        self.hub, self.fp, self.nid = info.get("hub"), info.get("fp"), info.get("node_id")
+        self.token = open(agent_files()["tunnel"]).read().strip()
+        self.pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="tunnel-job")
+        self.status = {"connected": False, "error": None, "since": None}
+
+    def _hub(self, path, payload, timeout):
+        return _pinned_https(self.hub, self.fp, "POST", path, payload, timeout=timeout,
+                             headers={"X-SM-Node": str(self.nid), "X-SM-Agent-Token": self.token})
+
+    def _local(self, job):
+        conn = http.client.HTTPConnection("127.0.0.1", self.local_port, timeout=600)
+        try:
+            conn.request(job["method"], job["path"], body=base64.b64decode(job.get("body") or "") or None, headers=job.get("headers") or {})
+            r = conn.getresponse()
+            data = r.read(64 * 1024 * 1024)
+            return {"id": job["id"], "status": r.status, "headers": {k: v for k, v in r.getheaders()
+                                                                     if k.lower() in ("content-type", "content-disposition")},
+                    "body": base64.b64encode(data).decode()}
+        except Exception as e:
+            out = json.dumps({"detail": "agent: {}".format(e)}).encode()
+            return {"id": job["id"], "status": 502, "headers": {"content-type": "application/json"}, "body": base64.b64encode(out).decode()}
+        finally:
+            conn.close()
+
+    def _run(self, job):
+        try:
+            self._hub("/api/nodes/tunnel/reply", {"replies": [self._local(job)]}, timeout=120)
+        except Exception as e:
+            log.warning("tunnel reply failed: %s", e)
+
+    def run(self):
+        delay = 2
+        while True:
+            try:
+                res = self._hub("/api/nodes/tunnel/poll", {}, timeout=40)
+                if not self.status["connected"]:
+                    log.info("connected to hub %s (outbound)", self.hub)
+                self.status.update(connected=True, error=None, since=self.status["since"] or time.time())
+                delay = 2
+                for job in res.get("jobs") or []:
+                    self.pool.submit(self._run, job)
+            except Exception as e:
+                if self.status["connected"] or self.status["error"] != str(e):
+                    log.warning("hub connection: %s (retrying)", e)
+                self.status.update(connected=False, error=str(e)[:300], since=None)
+                time.sleep(delay)
+                delay = min(delay * 2, 60)
 
 
 def agent_wait_enrolled(core):

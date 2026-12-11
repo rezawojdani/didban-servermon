@@ -10,6 +10,10 @@ python tests/t_sys.py     # System tab: parsers + safety rules on a fake Linux h
 python tests/t_inbox.py   # Inbox: grouping, ack, mute, SSH login rules (new IP / root / trusted / quiet hours) (22 checks)
 python tests/t_ai_limits.py # AI runs: cancel, time limit, one run per issue, own traffic not flagged (9 checks)
 python tests/t_fix.py     # "Fix with AI": scripted fake model, Claude + OpenAI formats    (16 checks)
+python tests/t_verdict.py  # AI verdict + verified evidence: harmless warnings close themselves     (9 checks)
+python tests/t_notify.py   # routing table: Mattermost / webhook / Telegram per kind, daily summary (8 checks)
+python tests/t_telegram.py # bot menu, buttons, PNG charts, per-chat prefs, silence (Telegram mocked) (19 checks)
+python tests/t_outbound.py # outbound agent: connects to the hub, no open port, tunnel auth       (12 checks)
 python tests/t_nodes.py   # multi-node: real hub + agent, one-line join, mTLS, attacks       (24 checks)
 python tests/t_ai.py      # relay that rejects optional API fields → automatic retry       (prints results)
 ```
