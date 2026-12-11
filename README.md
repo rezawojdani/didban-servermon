@@ -11,7 +11,12 @@
 
 *Didban* (دیدبان) is Persian for "watchman".
 
-![Didban ServerMon — Inbox](docs/screenshot-inbox.png)
+![All servers at a glance](docs/screenshot-fleet.png)
+
+<details><summary>More: the Problems list (details open right under the entry)</summary>
+
+![Problems](docs/screenshot-problems.png)
+</details>
 
 ## Features
 
@@ -144,6 +149,12 @@ for t in tests/t_*.py; do python "$t" || break; done
 Tests run on Linux and Windows. No real host command is executed: the System tests use a fake host. The multi-node test starts a real hub and a real agent on localhost. See [tests/README.md](tests/README.md).
 
 Stack: Python 3.10+, FastAPI / uvicorn, SQLite (WAL), psutil and cryptography. The frontend is vanilla JS with no build step and no CDN.
+
+## About this project
+
+Didban started as a tool I built for my own servers, and I share it in case it is useful to you too. It is tested
+(automated tests run on every change), but it is a personal project without commercial support: if you run it in
+production, please evaluate it for your environment first. Issues and suggestions are welcome.
 
 ## License
 
