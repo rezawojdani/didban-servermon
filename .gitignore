@@ -16,6 +16,7 @@ dist/
 offline/
 Offline Package/
 *.tar.gz
+*.tar.gz.sha256
 
 # local notes / private handoff (not for the public repository)
 HANDOFF.md

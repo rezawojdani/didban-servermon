@@ -28,7 +28,7 @@ if [ -d /run/systemd/system ] && command -v systemctl >/dev/null; then ok "syste
 else bad "systemd is not running (required for the service)"; fi
 
 # --- virtualization (auditd does not work inside containers) ---
-VIRT=$(systemd-detect-virt 2>/dev/null || echo unknown)
+VIRT=$(systemd-detect-virt 2>/dev/null); VIRT=${VIRT:-unknown}     # prints "none" (exit 1) on bare metal
 if systemd-detect-virt -c >/dev/null 2>&1; then
   warn "running inside a container ($VIRT): auditd command logging is not possible → shell-history fallback will be used"
 else ok "virtualization: $VIRT (auditd supported)"; fi
