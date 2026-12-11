@@ -264,11 +264,24 @@ class AIAgent(Worker):
             return bool(c["base_url"])
         return True                                          # ollama: local, no key needed
 
+    def not_ready(self):
+        """Why the AI cannot run, in plain words (None = ready)."""
+        c = self.core.settings()["ai"]
+        if not c["enabled"]:
+            return "AI is turned off — tick 'Enabled' in Settings → AI assistant and save"
+        if not c["model"]:
+            return "no AI model chosen — Settings → AI assistant → Model"
+        if c["provider"] == "anthropic" and not HAVE_SDK:
+            return "anthropic SDK not installed (needs Python 3.10+)"
+        if c["provider"] == "anthropic" and not c["api_key"]:
+            return "no API key — Settings → AI assistant → API key"
+        if c["provider"] == "openai" and not c["base_url"]:
+            return "no Base URL for the OpenAI-compatible provider — Settings → AI assistant"
+        return None
+
     def request_issue(self, issue_id, trigger, user):
         if not self.configured():
-            c = self.core.settings()["ai"]
-            raise ValueError("anthropic SDK not installed (needs Python 3.10+)" if c["provider"] == "anthropic" and not HAVE_SDK
-                             else "AI is not configured (Settings → AI: enable, provider, model, key/URL)")
+            raise ValueError(self.not_ready() or "AI is not configured (Settings → AI)")
         busy = self.core.db.scalar("SELECT id FROM ai_runs WHERE issue_id=? AND status IN ('queued','running') ORDER BY id DESC",
                                    (issue_id,))
         if busy:                                             # already being analyzed: never queue the same issue twice
@@ -302,7 +315,7 @@ class AIAgent(Worker):
 
     def request_question(self, question, user):
         if not self.configured():
-            raise ValueError("AI is not configured (Settings → AI)")
+            raise ValueError(self.not_ready() or "AI is not configured (Settings → AI)")
         rid = self.core.db.insert("ai_runs", {"ts": time.time(), "trigger": "question", "requested_by": user,
                                              "question": question[:2000], "status": "queued"})
         self.q.put(("question", rid, None, question[:2000]))
@@ -311,7 +324,7 @@ class AIAgent(Worker):
     def request_fix(self, issue_id, user):
         """"Fix with AI": the AI applies catalog fixes (low/medium risk) for this issue and verifies the result."""
         if not self.configured():
-            raise ValueError("AI is not configured (Settings → AI)")
+            raise ValueError(self.not_ready() or "AI is not configured (Settings → AI)")
         if not self.core.db.query("SELECT id FROM issues WHERE id=?", (issue_id,)):
             raise ValueError("issue not found")
         busy = self.core.db.scalar("SELECT COUNT(*) FROM ai_runs WHERE issue_id=? AND status IN ('queued','running')", (issue_id,))
