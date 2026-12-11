@@ -636,8 +636,11 @@ if [ "${SM_MODE:-docker}" = docker ] && [ "$IMAGE" = 1 ] && command -v docker >/
   if get /api/public/agent/image.tar "$W/image.tar"; then export SM_IMAGE_TAR="$W/image.tar"; fi
 fi
 cd "$W/didban"
-if [ -f /etc/default/didban ] && grep -qs '"mode": *"agent"' "$(grep -oP '^DIDBAN_CONF=\K.*' /etc/default/didban)"; then
-  echo -e "\033[1;36m==> This server is already an agent: updating it (it stays connected)\033[0m"
+CONFF=$(grep -oP '^DIDBAN_CONF=\K.*' /etc/default/didban 2>/dev/null || true)
+PKI="$(dirname "${CONFF:-/x/x}")/pki/agent"
+# update only an agent that is joined to THIS hub; anything else (new server, old/removed hub, wiped keys) joins
+if [ -n "$CONFF" ] && grep -qs '"mode": *"agent"' "$CONFF" && [ -f "$PKI/agent.crt" ] && grep -qsF "\"hub\": \"$HUB\"" "$PKI/node.json"; then
+  echo -e "\033[1;36m==> This server is already an agent of this hub: updating it (it stays connected)\033[0m"
   SM_YES=1 bash install.sh
 else
   EXTRA=(); [ "$OUTBOUND" = 1 ] && EXTRA=(--outbound)
@@ -703,7 +706,8 @@ def agent_enroll(core):
     _need_crypto()
     j = core.cfg.get("join") or {}
     if not (j.get("hub") and j.get("token") and j.get("fp")):
-        raise NodeError("not joined to a hub: run on this server  sudo bash install.sh --join <hub-url> --token <token> --fp <fingerprint>")
+        raise NodeError("not joined to a hub (new server, or it was removed / the hub was reinstalled). On the hub: "
+                        "Add server → copy the command and run it here, or: sudo bash install.sh --join <hub-url> --token <token> --fp <fingerprint>")
     f = agent_files()
     key = _new_key()
     csr = (x509.CertificateSigningRequestBuilder()
